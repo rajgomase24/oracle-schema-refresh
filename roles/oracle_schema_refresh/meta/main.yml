@@ -1,0 +1,40 @@
+---
+galaxy_info:
+  role_name: oracle_schema_refresh
+  author: Oracle DBA Team
+  description: Production-ready Ansible role for Oracle schema refresh operations using Data Pump
+  company: Enterprise Solutions
+  license: MIT
+  min_ansible_version: "2.9"
+  
+  platforms:
+    - name: EL
+      versions:
+        - "7"
+        - "8"
+        - "9"
+    - name: Ubuntu
+      versions:
+        - "18.04"
+        - "20.04"
+        - "22.04"
+    - name: Windows
+      versions:
+        - "2016"
+        - "2019"
+        - "2022"
+
+  galaxy_tags:
+    - oracle
+    - database
+    - datapump
+    - schema
+    - refresh
+    - backup
+    - dba
+
+dependencies: []
+
+collections:
+  - community.general
+  - ansible.posix

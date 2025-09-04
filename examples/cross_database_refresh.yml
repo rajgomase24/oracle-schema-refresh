@@ -1,0 +1,128 @@
+---
+# Cross-Database Schema Refresh Playbook
+# Refreshes schemas from production to test environment
+
+- name: Oracle Schema Refresh - Production to Test
+  hosts: localhost
+  gather_facts: yes
+  vars_files:
+    - vault.yml
+    
+  vars:
+    # Schema refresh configuration
+    oracle_schema_refresh:
+      schemas: 
+        - 'HR'
+        - 'FINANCE' 
+        - 'SALES'
+      refresh_mode: 'replace'
+      backup_before_refresh: true
+      force_session_kill: false
+      
+    # Source database (Production)
+    source_db:
+      host: "prod-db-01"
+      port: 1521
+      service_name: "PROD"
+      username: "datapump_user"
+      password: "{{ vault_prod_datapump_password }}"
+      
+    # Target database (Test)
+    target_db:
+      host: "test-db-01"
+      port: 1521
+      service_name: "TEST"
+      username: "datapump_user"
+      password: "{{ vault_test_datapump_password }}"
+    
+    # Performance configuration
+    parallel_degree: 4
+    export_compression: "ALL"
+    
+    # Directory configuration
+    oracle_directories:
+      export_dir: "/u01/app/oracle/admin/PROD/dpdump"
+      import_dir: "/u01/app/oracle/admin/TEST/dpdump"
+    
+    # Object filtering
+    exclude_objects:
+      - "STATISTICS"
+      - "TABLE_STATISTICS"
+      - "INDEX_STATISTICS"
+      
+    # Tablespace mapping
+    tablespace_mapping:
+      PROD_DATA: TEST_DATA
+      PROD_INDEX: TEST_INDEX
+      PROD_LOB: TEST_LOB
+    
+    # Notification settings
+    error_handling:
+      send_notifications: true
+      notification_email: "dba-team@company.com"
+      max_retries: 3
+      cleanup_on_failure: true
+    
+    # Validation settings
+    validations:
+      check_object_counts: true
+      check_row_counts: true
+      check_constraints: true
+      compile_invalid_objects: true
+      update_statistics: true
+      
+    # Critical tables for row count validation
+    critical_tables:
+      - "EMPLOYEES"
+      - "DEPARTMENTS"
+      - "CUSTOMERS"
+      - "ORDERS"
+      - "PRODUCTS"
+
+  pre_tasks:
+    - name: Display refresh information
+      debug:
+        msg: |
+          ===============================================
+          Oracle Schema Refresh - Production to Test
+          ===============================================
+          Schemas to refresh: {{ oracle_schema_refresh.schemas | join(', ') }}
+          Source: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
+          Target: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
+          Mode: {{ oracle_schema_refresh.refresh_mode }}
+          Parallel degree: {{ parallel_degree }}
+          Backup enabled: {{ oracle_schema_refresh.backup_before_refresh }}
+          ===============================================
+
+    - name: Verify Ansible Vault passwords are loaded
+      assert:
+        that:
+          - vault_prod_datapump_password is defined
+          - vault_test_datapump_password is defined
+        fail_msg: "Ansible Vault passwords not loaded. Run with --ask-vault-pass"
+
+  roles:
+    - oracle_schema_refresh
+
+  post_tasks:
+    - name: Display completion summary
+      debug:
+        msg: |
+          ===============================================
+          Schema Refresh Completed Successfully!
+          ===============================================
+          Duration: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
+          Validation Status: {{ validation_summary.overall_status | default('Unknown') }}
+          Report Location: {{ oracle_directories.import_dir }}/validation_report_{{ refresh_timestamp }}.txt
+          ===============================================
+
+  handlers:
+    - name: notify_teams
+      uri:
+        url: "{{ teams_webhook_url | default('') }}"
+        method: POST
+        body_format: json
+        body:
+          text: "Oracle Schema Refresh completed: {{ oracle_schema_refresh.schemas | join(', ') }} from {{ source_db.service_name }} to {{ target_db.service_name }}"
+      when: teams_webhook_url is defined
+      ignore_errors: yes

@@ -1,0 +1,175 @@
+---
+# Same Database Atomic Schema Refresh Playbook
+# Performs atomic schema swap within the same database instance
+
+- name: Oracle Schema Refresh - Same Database Atomic
+  hosts: localhost
+  gather_facts: yes
+  vars_files:
+    - vault.yml
+    
+  vars:
+    # Schema refresh configuration for atomic swap
+    oracle_schema_refresh:
+      schemas: 
+        - 'CRITICAL_APP'
+      refresh_mode: 'same_db_atomic'
+      same_database_refresh: true
+      backup_before_refresh: true
+      preserve_original_schema: true
+      force_session_kill: true
+      
+    # Source and target are the same database
+    source_db:
+      host: "prod-db-01"
+      port: 1521
+      service_name: "PROD"
+      username: "system"
+      password: "{{ vault_system_password }}"
+      
+    target_db:
+      host: "prod-db-01"
+      port: 1521
+      service_name: "PROD"
+      username: "system"
+      password: "{{ vault_system_password }}"
+    
+    # Naming configuration for atomic swap
+    temp_schema_suffix: "_TEMP_{{ ansible_date_time.epoch }}"
+    original_schema_suffix: "_OLD_{{ ansible_date_time.epoch }}"
+    
+    # Performance configuration
+    parallel_degree: 6
+    export_compression: "METADATA_ONLY"  # Faster for same database
+    
+    # Directory configuration (same for both export and import)
+    oracle_directories:
+      export_dir: "/u01/app/oracle/admin/PROD/dpdump"
+      import_dir: "/u01/app/oracle/admin/PROD/dpdump"
+    
+    # Minimal object filtering for atomic operations
+    exclude_objects:
+      - "STATISTICS"
+      
+    # High priority notification settings
+    error_handling:
+      send_notifications: true
+      notification_email: "critical-alerts@company.com"
+      max_retries: 2
+      cleanup_on_failure: true
+    
+    # Comprehensive validation for critical operations
+    validations:
+      check_object_counts: true
+      check_row_counts: true
+      check_constraints: true
+      check_invalid_objects: true
+      compile_invalid_objects: true
+      update_statistics: true
+      
+    # All tables are critical for this application
+    critical_tables:
+      - "APP_USERS"
+      - "APP_SESSIONS"
+      - "APP_CONFIG"
+      - "APP_TRANSACTIONS"
+      - "APP_AUDIT_LOG"
+
+  pre_tasks:
+    - name: Display atomic refresh warning
+      debug:
+        msg: |
+          ==========================================
+          ⚠️  ATOMIC SCHEMA REFRESH WARNING ⚠️
+          ==========================================
+          This will perform an atomic schema swap on:
+          Database: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
+          Schema: {{ oracle_schema_refresh.schemas[0] }}
+          
+          During the operation:
+          1. Original schema will be renamed to: {{ oracle_schema_refresh.schemas[0] }}{{ original_schema_suffix }}
+          2. New schema will be created as: {{ oracle_schema_refresh.schemas[0] }}{{ temp_schema_suffix }}
+          3. Atomic swap will be performed
+          4. Active sessions will be terminated: {{ oracle_schema_refresh.force_session_kill }}
+          
+          ⚠️  This is a PRODUCTION operation! ⚠️
+          ==========================================
+
+    - name: Confirm atomic refresh execution
+      pause:
+        prompt: |
+          Are you sure you want to proceed with atomic schema refresh? 
+          This will affect live production systems.
+          Type 'yes' to continue, or Ctrl+C to abort
+      register: confirm_refresh
+
+    - name: Validate confirmation
+      assert:
+        that: confirm_refresh.user_input | lower == 'yes'
+        fail_msg: "Operation cancelled by user"
+
+    - name: Pre-flight check - Verify schema exists and is accessible
+      shell: |
+        export ORACLE_HOME={{ oracle_client.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ source_db.username }}/{{ source_db.password }}@{{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }} <<EOF
+        SELECT 'SCHEMA_EXISTS' FROM dba_users WHERE username = UPPER('{{ oracle_schema_refresh.schemas[0] }}');
+        EXIT;
+        EOF
+      register: schema_check
+      failed_when: "'SCHEMA_EXISTS' not in schema_check.stdout"
+
+  roles:
+    - oracle_schema_refresh
+
+  post_tasks:
+    - name: Verify atomic swap completion
+      shell: |
+        export ORACLE_HOME={{ oracle_client.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        SET PAGESIZE 0
+        SET FEEDBACK OFF
+        SELECT username || ' - ' || account_status 
+        FROM dba_users 
+        WHERE username IN (
+          UPPER('{{ oracle_schema_refresh.schemas[0] }}'),
+          UPPER('{{ oracle_schema_refresh.schemas[0] }}{{ original_schema_suffix }}')
+        )
+        ORDER BY username;
+        EXIT;
+        EOF
+      register: final_schema_status
+
+    - name: Display atomic swap results
+      debug:
+        msg: |
+          ===============================================
+          Atomic Schema Refresh Completed Successfully!
+          ===============================================
+          Schema Status:
+          {{ final_schema_status.stdout }}
+          
+          Duration: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
+          Original schema backed up as: {{ oracle_schema_refresh.schemas[0] }}{{ original_schema_suffix }}
+          Validation Status: {{ validation_summary.overall_status | default('Unknown') }}
+          ===============================================
+
+    - name: Send critical success notification
+      mail:
+        to: "{{ error_handling.notification_email }}"
+        subject: "🟢 CRITICAL: Atomic Schema Refresh SUCCESS - {{ oracle_schema_refresh.schemas[0] }}"
+        body: |
+          Atomic schema refresh completed successfully for critical production system.
+          
+          Details:
+          - Schema: {{ oracle_schema_refresh.schemas[0] }}
+          - Database: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
+          - Duration: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
+          - Backup schema: {{ oracle_schema_refresh.schemas[0] }}{{ original_schema_suffix }}
+          - Validation: {{ validation_summary.overall_status | default('Unknown') }}
+          - Timestamp: {{ ansible_date_time.iso8601 }}
+          
+          The system is now ready for application testing.
+      when: error_handling.send_notifications
+      ignore_errors: yes

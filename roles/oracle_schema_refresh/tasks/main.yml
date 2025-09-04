@@ -1,0 +1,127 @@
+---
+# Main entry point for Oracle Schema Refresh Role
+# This orchestrates the complete refresh workflow
+
+- name: "Oracle Schema Refresh - Starting Process"
+  debug:
+    msg: |
+      Starting Oracle Schema Refresh Process
+      Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
+      Mode: {{ oracle_schema_refresh.refresh_mode }}
+      Same DB: {{ oracle_schema_refresh.same_database_refresh }}
+      Timestamp: {{ ansible_date_time.iso8601 }}
+
+- name: "Set refresh timestamp for unique naming"
+  set_fact:
+    refresh_timestamp: "{{ ansible_date_time.epoch }}"
+    refresh_date: "{{ ansible_date_time.iso8601 }}"
+
+- name: "Detect same database refresh automatically"
+  set_fact:
+    oracle_schema_refresh: "{{ oracle_schema_refresh | combine({'same_database_refresh': true}) }}"
+  when: 
+    - source_db.host == target_db.host
+    - source_db.port == target_db.port  
+    - source_db.service_name == target_db.service_name
+
+- name: "Validate required variables"
+  assert:
+    that:
+      - oracle_schema_refresh.schemas is defined
+      - oracle_schema_refresh.schemas | length > 0
+      - source_db.host is defined
+      - source_db.username is defined
+      - target_db.host is defined
+      - target_db.username is defined
+    fail_msg: "Required variables are missing. Please check your configuration."
+
+- name: "Pre-refresh validations"
+  include_tasks: pre_validations.yml
+  tags:
+    - validation
+    - pre_validation
+
+- name: "Export schemas from source database"
+  include_tasks: export_schema.yml
+  tags:
+    - export
+    - datapump_export
+
+- name: "Prepare target database and schemas"
+  include_tasks: prepare_target.yml
+  tags:
+    - prepare
+    - target_preparation
+
+- name: "Import schemas to target database"
+  include_tasks: import_schema.yml
+  tags:
+    - import
+    - datapump_import
+
+- name: "Post-refresh validations and cleanup"
+  include_tasks: post_validations.yml
+  tags:
+    - validation
+    - post_validation
+
+- name: "Oracle Schema Refresh - Process Completed Successfully"
+  debug:
+    msg: |
+      Oracle Schema Refresh Process Completed Successfully!
+      Schemas refreshed: {{ oracle_schema_refresh.schemas | join(', ') }}
+      Total execution time: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
+      Completed at: {{ ansible_date_time.iso8601 }}
+
+- name: "Send completion notification"
+  mail:
+    to: "{{ error_handling.notification_email }}"
+    subject: "Oracle Schema Refresh Completed Successfully"
+    body: |
+      Oracle Schema Refresh Process has completed successfully.
+      
+      Details:
+      - Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
+      - Source DB: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
+      - Target DB: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
+      - Refresh Mode: {{ oracle_schema_refresh.refresh_mode }}
+      - Same Database: {{ oracle_schema_refresh.same_database_refresh }}
+      - Started: {{ refresh_date }}
+      - Completed: {{ ansible_date_time.iso8601 }}
+      - Duration: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
+  when: 
+    - error_handling.send_notifications
+    - error_handling.notification_email is defined
+    - error_handling.notification_email != ""
+  ignore_errors: yes
+
+rescue:
+  - name: "Handle refresh failure"
+    include_tasks: rollback.yml
+    tags:
+      - rollback
+      - error_handling
+
+  - name: "Send failure notification"
+    mail:
+      to: "{{ error_handling.notification_email }}"
+      subject: "Oracle Schema Refresh Failed"
+      body: |
+        Oracle Schema Refresh Process has failed.
+        
+        Details:
+        - Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
+        - Source DB: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
+        - Target DB: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
+        - Started: {{ refresh_date }}
+        - Failed: {{ ansible_date_time.iso8601 }}
+        - Error: {{ ansible_failed_result.msg | default('Unknown error') }}
+    when: 
+      - error_handling.send_notifications
+      - error_handling.notification_email is defined
+      - error_handling.notification_email != ""
+    ignore_errors: yes
+
+  - name: "Fail the playbook after cleanup"
+    fail:
+      msg: "Oracle Schema Refresh failed. Cleanup completed. Check logs for details."

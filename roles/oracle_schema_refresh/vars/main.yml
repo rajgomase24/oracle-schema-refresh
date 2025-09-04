@@ -1,0 +1,116 @@
+---
+# Default variables for Oracle Schema Refresh Role
+# These can be overridden in playbooks, inventory, or group_vars
+
+# Schema Configuration
+oracle_schema_refresh:
+  schemas: []                                    # List of schema names to refresh
+  same_database_refresh: false                   # Auto-detected if source == target
+  refresh_mode: "replace"                        # replace|merge|incremental|same_db_atomic
+  backup_before_refresh: true                    # Create backup before refresh
+  preserve_original_schema: true                 # Keep original schema as backup
+  force_session_kill: false                     # Forcefully terminate active sessions
+
+# Database Connection Details
+source_db:
+  host: ""
+  port: 1521
+  service_name: ""
+  username: ""
+  password: "{{ vault_source_db_password }}"    # Always use Ansible Vault
+  
+target_db:
+  host: ""
+  port: 1521
+  service_name: ""
+  username: ""
+  password: "{{ vault_target_db_password }}"    # Always use Ansible Vault
+
+# Schema Naming Configuration
+temp_schema_suffix: "_TEMP_{{ ansible_date_time.epoch }}"
+original_schema_suffix: "_OLD_{{ ansible_date_time.epoch }}"
+
+# Performance Configuration
+parallel_degree: 4                              # Based on system resources
+export_compression: "ALL"                       # NONE|METADATA_ONLY|DATA_ONLY|ALL
+import_transform: true                           # Enable data transformation
+
+# Oracle Directory Configuration
+oracle_directories:
+  export_dir: "/u01/app/oracle/admin/{{ source_db.service_name }}/dpdump"
+  import_dir: "/u01/app/oracle/admin/{{ target_db.service_name }}/dpdump"
+  
+# Data Pump Job Configuration
+datapump_jobs:
+  export_job_prefix: "EXPORT"
+  import_job_prefix: "IMPORT"
+  max_job_runtime: 28800                         # 8 hours in seconds
+  job_monitor_interval: 60                       # Check job status every 60 seconds
+
+# Object Filtering
+exclude_objects:
+  - "STATISTICS"
+  - "TABLE_STATISTICS" 
+  - "INDEX_STATISTICS"
+  
+include_objects: []                              # If empty, include all objects
+
+# Tablespace Configuration
+tablespace_mapping: {}                          # Map source tablespaces to target tablespaces
+
+# Validation Configuration
+validations:
+  check_object_counts: true
+  check_row_counts: true
+  check_constraints: true
+  check_invalid_objects: true
+  compile_invalid_objects: true
+  update_statistics: true
+
+# Error Handling Configuration
+error_handling:
+  max_retries: 3
+  retry_delay: 30                               # seconds
+  cleanup_on_failure: true
+  send_notifications: false
+  notification_email: ""
+
+# Logging Configuration
+logging:
+  log_level: "INFO"                             # DEBUG|INFO|WARN|ERROR
+  log_retention_days: 30
+  detailed_logging: true
+
+# Security Configuration
+security:
+  encrypt_dump_files: false
+  encryption_password: "{{ vault_encryption_password | default('') }}"
+  audit_operations: true
+
+# Database Server Configuration
+database_servers:
+  source_server: "{{ groups['oracle_source'][0] | default(source_db.host) }}"
+  target_server: "{{ groups['oracle_target'][0] | default(target_db.host) }}"
+
+# Oracle Client Configuration (on database servers)
+oracle_client:
+  linux:
+    oracle_home: "/u01/app/oracle/product/19.0.0/dbhome_1"
+    path_separator: ":"
+    oracle_sid: "{{ source_db.service_name }}"  # Default for source operations
+  windows:
+    oracle_home: "C:\\app\\oracle\\product\\19.0.0\\dbhome_1"
+    path_separator: ";"
+    oracle_sid: "{{ source_db.service_name }}"  # Default for source operations
+
+# Connection Configuration (local connections on database servers)
+db_connections:
+  source_local: "{{ source_db.username }}/{{ source_db.password }}@{{ source_db.service_name }}"
+  target_local: "{{ target_db.username }}/{{ target_db.password }}@{{ target_db.service_name }}"
+
+# Timeout Configuration (in seconds)
+timeouts:
+  connection_timeout: 30
+  export_timeout: 14400                         # 4 hours
+  import_timeout: 14400                         # 4 hours
+  validation_timeout: 1800                      # 30 minutes

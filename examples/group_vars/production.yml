@@ -1,0 +1,71 @@
+---
+# Group variables for Production environment
+# File: group_vars/production.yml
+
+# Environment-specific Oracle configuration
+oracle_client:
+  linux:
+    oracle_home: "/u01/app/oracle/product/19.0.0/dbhome_1"
+    path_separator: ":"
+  windows:
+    oracle_home: "C:\\app\\oracle\\product\\19.0.0\\dbhome_1"
+    path_separator: ";"
+
+# Production-specific performance settings
+parallel_degree: 8
+export_compression: "ALL"
+import_transform: true
+
+# Production directory paths
+oracle_directories:
+  export_dir: "/u01/app/oracle/admin/{{ source_db.service_name }}/dpdump"
+  import_dir: "/u01/app/oracle/admin/{{ target_db.service_name }}/dpdump"
+
+# Production security settings
+security:
+  encrypt_dump_files: true
+  encryption_password: "{{ vault_encryption_password }}"
+  audit_operations: true
+
+# Production error handling
+error_handling:
+  max_retries: 3
+  retry_delay: 60
+  cleanup_on_failure: true
+  send_notifications: true
+  notification_email: "prod-dba@company.com"
+
+# Production timeout settings (longer for large datasets)
+timeouts:
+  connection_timeout: 60
+  export_timeout: 28800  # 8 hours
+  import_timeout: 28800  # 8 hours
+  validation_timeout: 3600  # 1 hour
+
+# Production logging
+logging:
+  log_level: "INFO"
+  log_retention_days: 90
+  detailed_logging: true
+
+# Production validation settings
+validations:
+  check_object_counts: true
+  check_row_counts: true
+  check_constraints: true
+  check_invalid_objects: true
+  compile_invalid_objects: true
+  update_statistics: true
+
+# Production-specific object exclusions
+exclude_objects:
+  - "STATISTICS"
+  - "TABLE_STATISTICS"
+  - "INDEX_STATISTICS"
+  - "CLUSTER_STATISTICS"
+
+# Monitoring integration
+monitoring:
+  enabled: true
+  endpoint: "https://monitoring.company.com/api/metrics"
+  api_key: "{{ vault_monitoring_api_key }}"

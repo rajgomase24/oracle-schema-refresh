@@ -1,0 +1,178 @@
+---
+# Export schemas from source database using Oracle Data Pump
+# Handles both single and multiple schema exports with proper error handling
+
+- name: "Export Phase Started"
+  debug:
+    msg: "Starting schema export from {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}"
+
+- name: "Create export directory on source server"
+  file:
+    path: "{{ oracle_directories.export_dir }}"
+    state: directory
+    mode: '0755'
+    owner: oracle
+    group: oinstall
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Set export job variables"
+  set_fact:
+    export_job_name: "{{ datapump_jobs.export_job_prefix }}_{{ item | upper }}_{{ refresh_timestamp }}"
+    export_dump_file: "{{ item | upper }}_{{ refresh_timestamp }}.dmp"
+    export_log_file: "{{ item | upper }}_export_{{ refresh_timestamp }}.log"
+    export_parfile: "{{ item | upper }}_export_{{ refresh_timestamp }}.par"
+    current_schema: "{{ item }}"
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  register: export_jobs
+
+- name: "Generate export parameter files"
+  template:
+    src: export_parfile.j2
+    dest: "{{ oracle_directories.export_dir }}/{{ item.ansible_facts.export_parfile }}"
+    mode: '0644'
+  vars:
+    export_job_name: "{{ item.ansible_facts.export_job_name }}"
+    export_log_file: "{{ item.ansible_facts.export_log_file }}"
+    export_dump_file: "{{ item.ansible_facts.export_dump_file }}"
+    export_directory: "EXPORT_DIR"
+    schemas: ["{{ item.ansible_facts.current_schema }}"]
+  loop: "{{ export_jobs.results }}"
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Execute Data Pump export jobs"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ source_db.service_name }}
+    nohup expdp {{ db_connections.source_local }} \
+      PARFILE={{ oracle_directories.export_dir }}/{{ item.ansible_facts.export_parfile }} > /dev/null 2>&1 &
+    echo $!
+  register: export_pids
+  loop: "{{ export_jobs.results }}"
+  delegate_to: "{{ database_servers.source_server }}"
+  no_log: true
+
+- name: "Monitor export job progress"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ source_db.service_name }}
+    sqlplus -S {{ db_connections.source_local }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT job_name, state, degree, attached_sessions 
+    FROM dba_datapump_jobs 
+    WHERE job_name = '{{ item.ansible_facts.export_job_name }}'
+    AND owner_name = UPPER('{{ source_db.username }}');
+    EXIT;
+    EOF
+  register: export_job_status
+  loop: "{{ export_jobs.results }}"
+  until: "'COMPLETED' in export_job_status.stdout or 'NOT RUNNING' in export_job_status.stdout"
+  retries: "{{ (timeouts.export_timeout / datapump_jobs.job_monitor_interval) | int }}"
+  delay: "{{ datapump_jobs.job_monitor_interval }}"
+  no_log: true
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Check for export job failures"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ source_db.username }}/{{ source_db.password }}@{{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT state FROM dba_datapump_jobs 
+    WHERE job_name = '{{ item.ansible_facts.export_job_name }}'
+    AND owner_name = UPPER('{{ source_db.username }}');
+    EXIT;
+    EOF
+  register: final_export_status
+  failed_when: "'COMPLETED' not in final_export_status.stdout"
+  loop: "{{ export_jobs.results }}"
+  no_log: true
+
+- name: "Verify export dump files were created"
+  stat:
+    path: "{{ oracle_directories.export_dir }}/{{ item.ansible_facts.export_dump_file }}"
+  register: dump_file_check
+  failed_when: not dump_file_check.stat.exists
+  loop: "{{ export_jobs.results }}"
+  delegate_to: "{{ groups['oracle_source'][0] | default('localhost') }}"
+
+- name: "Get export dump file sizes"
+  shell: |
+    ls -lh {{ oracle_directories.export_dir }}/{{ item.ansible_facts.export_dump_file }} | awk '{print $5}'
+  register: dump_file_sizes
+  loop: "{{ export_jobs.results }}"
+  delegate_to: "{{ groups['oracle_source'][0] | default('localhost') }}"
+
+- name: "Check export log files for errors"
+  shell: |
+    if [ -f "{{ oracle_directories.export_dir }}/{{ item.ansible_facts.export_log_file }}" ]; then
+      grep -i "error\|ora-\|failed" "{{ oracle_directories.export_dir }}/{{ item.ansible_facts.export_log_file }}" || echo "No errors found"
+    else
+      echo "Log file not found"
+    fi
+  register: export_log_errors
+  loop: "{{ export_jobs.results }}"
+  delegate_to: "{{ groups['oracle_source'][0] | default('localhost') }}"
+
+- name: "Display export warnings if any"
+  debug:
+    msg: "Export warnings for {{ item.item.ansible_facts.current_schema }}: {{ item.stdout }}"
+  loop: "{{ export_log_errors.results }}"
+  when: 
+    - "'No errors found' not in item.stdout"
+    - "'Log file not found' not in item.stdout"
+  loop_control:
+    label: "{{ item.item.ansible_facts.current_schema }}"
+
+- name: "Copy dump files to target server (cross-database mode)"
+  synchronize:
+    src: "{{ oracle_directories.export_dir }}/{{ item.ansible_facts.export_dump_file }}"
+    dest: "{{ oracle_directories.import_dir }}/{{ item.ansible_facts.export_dump_file }}"
+    rsync_opts:
+      - "--progress"
+      - "--partial"
+  loop: "{{ export_jobs.results }}"
+  delegate_to: "{{ groups['oracle_source'][0] | default('localhost') }}"
+  when: 
+    - not oracle_schema_refresh.same_database_refresh
+    - groups['oracle_target'] is defined
+
+- name: "Set dump file permissions on target server"
+  file:
+    path: "{{ oracle_directories.import_dir }}/{{ item.ansible_facts.export_dump_file }}"
+    mode: '0644'
+    owner: oracle
+    group: oinstall
+  loop: "{{ export_jobs.results }}"
+  delegate_to: "{{ groups['oracle_target'][0] | default('localhost') }}"
+  when: 
+    - not oracle_schema_refresh.same_database_refresh
+    - groups['oracle_target'] is defined
+
+- name: "Store export job information for import phase"
+  set_fact:
+    completed_exports: "{{ completed_exports | default([]) + [export_info] }}"
+  vars:
+    export_info:
+      schema: "{{ item.item.ansible_facts.current_schema }}"
+      dump_file: "{{ item.item.ansible_facts.export_dump_file }}"
+      log_file: "{{ item.item.ansible_facts.export_log_file }}"
+      job_name: "{{ item.item.ansible_facts.export_job_name }}"
+      file_size: "{{ dump_file_sizes.results[ansible_loop.index0].stdout }}"
+  loop: "{{ export_jobs.results }}"
+  loop_control:
+    extended: yes
+
+- name: "Export Phase Completed Successfully"
+  debug:
+    msg: |
+      Schema export completed successfully:
+      {% for export in completed_exports %}
+      - Schema: {{ export.schema }}
+        Dump file: {{ export.dump_file }} ({{ export.file_size }})
+        Job: {{ export.job_name }}
+      {% endfor %}
+      Total exported schemas: {{ completed_exports | length }}

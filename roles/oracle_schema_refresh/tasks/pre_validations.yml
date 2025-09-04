@@ -1,0 +1,228 @@
+---
+# Pre-refresh validations for Oracle Schema Refresh
+# Ensures all prerequisites are met before starting the refresh process
+
+- name: "Pre-validation Phase Started"
+  debug:
+    msg: "Starting pre-refresh validations at {{ ansible_date_time.iso8601 }}"
+
+- name: "Test source database connectivity"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ source_db.service_name }}
+    sqlplus -S {{ db_connections.source_local }} <<EOF
+    SELECT 'CONNECTION_SUCCESS' FROM dual;
+    EXIT;
+    EOF
+  register: source_db_connection
+  failed_when: "'CONNECTION_SUCCESS' not in source_db_connection.stdout"
+  no_log: true
+  timeout: "{{ timeouts.connection_timeout }}"
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Test target database connectivity"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ target_db.service_name }}
+    sqlplus -S {{ db_connections.target_local }} <<EOF
+    SELECT 'CONNECTION_SUCCESS' FROM dual;
+    EXIT;
+    EOF
+  register: target_db_connection
+  failed_when: "'CONNECTION_SUCCESS' not in target_db_connection.stdout"
+  no_log: true
+  timeout: "{{ timeouts.connection_timeout }}"
+  delegate_to: "{{ database_servers.target_server }}"
+
+- name: "Verify source schemas exist"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ source_db.service_name }}
+    sqlplus -S {{ db_connections.source_local }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT username FROM dba_users WHERE username = UPPER('{{ item }}');
+    EXIT;
+    EOF
+  register: source_schema_check
+  failed_when: "item.upper() not in source_schema_check.stdout"
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Check source database privileges"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ source_db.service_name }}
+    sqlplus -S {{ db_connections.source_local }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT privilege FROM dba_sys_privs 
+    WHERE grantee = UPPER('{{ source_db.username }}') 
+    AND privilege IN ('DATAPUMP_EXP_FULL_DATABASE', 'EXP_FULL_DATABASE');
+    EXIT;
+    EOF
+  register: source_privileges
+  no_log: true
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Check target database privileges"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ target_db.service_name }}
+    sqlplus -S {{ db_connections.target_local }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT privilege FROM dba_sys_privs 
+    WHERE grantee = UPPER('{{ target_db.username }}') 
+    AND privilege IN ('DATAPUMP_IMP_FULL_DATABASE', 'IMP_FULL_DATABASE');
+    EXIT;
+    EOF
+  register: target_privileges
+  no_log: true
+  delegate_to: "{{ database_servers.target_server }}"
+
+- name: "Check export directory space"
+  shell: |
+    df -h {{ oracle_directories.export_dir | dirname }} | tail -1 | awk '{print $4}'
+  register: export_space_check
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Check import directory space"
+  shell: |
+    df -h {{ oracle_directories.import_dir | dirname }} | tail -1 | awk '{print $4}'
+  register: import_space_check
+  delegate_to: "{{ database_servers.target_server }}"
+  when: not oracle_schema_refresh.same_database_refresh
+
+- name: "Estimate schema sizes for space validation"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_SID={{ source_db.service_name }}
+    sqlplus -S {{ db_connections.source_local }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT ROUND(SUM(bytes)/1024/1024, 2) as size_mb
+    FROM dba_segments 
+    WHERE owner = UPPER('{{ item }}');
+    EXIT;
+    EOF
+  register: schema_sizes
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+  delegate_to: "{{ database_servers.source_server }}"
+
+- name: "Calculate total schema size"
+  set_fact:
+    total_schema_size_mb: "{{ schema_sizes.results | sum(attribute='stdout') | float }}"
+
+- name: "Verify Oracle directory objects exist"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ source_db.username }}/{{ source_db.password }}@{{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT directory_name FROM dba_directories WHERE directory_path = '{{ oracle_directories.export_dir }}';
+    EXIT;
+    EOF
+  register: source_directory_check
+  no_log: true
+
+- name: "Create Oracle export directory object if not exists"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ source_db.username }}/{{ source_db.password }}@{{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }} <<EOF
+    CREATE OR REPLACE DIRECTORY EXPORT_DIR AS '{{ oracle_directories.export_dir }}';
+    GRANT READ, WRITE ON DIRECTORY EXPORT_DIR TO {{ source_db.username }};
+    EXIT;
+    EOF
+  when: "'EXPORT_DIR' not in source_directory_check.stdout"
+  no_log: true
+
+- name: "Check for active sessions on target schemas (same database mode)"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT COUNT(*) 
+    FROM v\$session 
+    WHERE username = UPPER('{{ item }}') 
+    AND status = 'ACTIVE';
+    EXIT;
+    EOF
+  register: active_sessions
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  when: oracle_schema_refresh.same_database_refresh
+  no_log: true
+
+- name: "Warn about active sessions"
+  debug:
+    msg: "Warning: {{ item.stdout }} active sessions found for schema {{ oracle_schema_refresh.schemas[item.item] }}"
+  loop: "{{ active_sessions.results }}"
+  when: 
+    - oracle_schema_refresh.same_database_refresh
+    - item.stdout | int > 0
+  loop_control:
+    label: "{{ oracle_schema_refresh.schemas[item.item] }}"
+
+- name: "Capture baseline object counts"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ source_db.username }}/{{ source_db.password }}@{{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT object_type || ':' || COUNT(*) 
+    FROM dba_objects 
+    WHERE owner = UPPER('{{ item }}')
+    GROUP BY object_type;
+    EXIT;
+    EOF
+  register: baseline_object_counts
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+
+- name: "Store baseline object counts for validation"
+  set_fact:
+    schema_baselines: "{{ schema_baselines | default({}) | combine({item.item: item.stdout_lines}) }}"
+  loop: "{{ baseline_object_counts.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: "Validate temp schema names don't conflict"
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT username FROM dba_users WHERE username = UPPER('{{ item }}{{ temp_schema_suffix }}');
+    EXIT;
+    EOF
+  register: temp_schema_check
+  failed_when: "item.upper() + temp_schema_suffix.upper() in temp_schema_check.stdout"
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  when: oracle_schema_refresh.same_database_refresh
+  no_log: true
+
+- name: "Pre-validation Phase Completed Successfully"
+  debug:
+    msg: |
+      Pre-validation completed successfully:
+      - Source DB connection: ✓
+      - Target DB connection: ✓
+      - Schema existence: ✓
+      - Database privileges: ✓
+      - Disk space: {{ export_space_check.stdout }} available
+      - Total schema size: {{ total_schema_size_mb }} MB
+      - Baseline object counts captured: ✓

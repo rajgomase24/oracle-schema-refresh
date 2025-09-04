@@ -1,0 +1,43 @@
+# Ansible Vault file template
+# Create this file using: ansible-vault create vault.yml
+# Edit using: ansible-vault edit vault.yml
+
+# Source database passwords
+vault_source_db_password: "SecureSourcePassword123!"
+vault_prod_datapump_password: "DataPumpUser2024!"
+
+# Target database passwords  
+vault_target_db_password: "SecureTargetPassword123!"
+vault_test_datapump_password: "TestDataPump2024!"
+
+# System user passwords
+vault_system_password: "SystemPassword123!"
+
+# Schema user passwords (for connectivity testing)
+vault_hr_password: "HRPassword123!"
+vault_finance_password: "FinancePassword123!"
+vault_sales_password: "SalesPassword123!"
+vault_critical_app_password: "CriticalApp123!"
+
+# Encryption password for dump files (optional)
+vault_encryption_password: "DumpFileEncryption2024!"
+
+# Email credentials for notifications (if using authenticated SMTP)
+vault_smtp_username: "notifications@company.com"
+vault_smtp_password: "SMTPPassword123!"
+
+# Database connection strings (alternative format)
+vault_prod_connection_string: "prod-db-01:1521/PROD"
+vault_test_connection_string: "test-db-01:1521/TEST"
+
+# API keys for monitoring integrations (optional)
+vault_monitoring_api_key: "monitoring-api-key-here"
+vault_teams_webhook_url: "https://company.webhook.office.com/webhookb2/..."
+
+# Backup storage credentials (if using cloud storage)
+vault_aws_access_key: "AKIAIOSFODNN7EXAMPLE"
+vault_aws_secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+# Database administrative passwords
+vault_dba_password: "DBAPassword123!"
+vault_sysdba_password: "SysDBAPassword123!"

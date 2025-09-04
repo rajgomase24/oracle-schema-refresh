@@ -1,0 +1,75 @@
+---
+# Group variables for Test/Development environment
+# File: group_vars/test.yml
+
+# Environment-specific Oracle configuration
+oracle_client:
+  linux:
+    oracle_home: "/u01/app/oracle/product/19.0.0/dbhome_1"
+    path_separator: ":"
+  windows:
+    oracle_home: "C:\\app\\oracle\\product\\19.0.0\\dbhome_1"
+    path_separator: ";"
+
+# Test environment performance settings (lower resource usage)
+parallel_degree: 4
+export_compression: "METADATA_ONLY"
+import_transform: false
+
+# Test directory paths
+oracle_directories:
+  export_dir: "/u01/app/oracle/admin/{{ source_db.service_name }}/dpdump"
+  import_dir: "/u01/app/oracle/admin/{{ target_db.service_name }}/dpdump"
+
+# Test environment security settings (less restrictive)
+security:
+  encrypt_dump_files: false
+  encryption_password: ""
+  audit_operations: false
+
+# Test environment error handling
+error_handling:
+  max_retries: 2
+  retry_delay: 30
+  cleanup_on_failure: true
+  send_notifications: false
+  notification_email: "dev-team@company.com"
+
+# Test timeout settings (shorter for smaller datasets)
+timeouts:
+  connection_timeout: 30
+  export_timeout: 7200   # 2 hours
+  import_timeout: 7200   # 2 hours
+  validation_timeout: 1800  # 30 minutes
+
+# Test environment logging
+logging:
+  log_level: "DEBUG"
+  log_retention_days: 30
+  detailed_logging: true
+
+# Test validation settings (more permissive)
+validations:
+  check_object_counts: true
+  check_row_counts: false  # Skip for test data
+  check_constraints: true
+  check_invalid_objects: false
+  compile_invalid_objects: true
+  update_statistics: false  # Skip for faster completion
+
+# Test-specific object exclusions
+exclude_objects:
+  - "STATISTICS"
+  - "TABLE_STATISTICS"
+  - "INDEX_STATISTICS"
+  - "MATERIALIZED_VIEW_LOG"
+
+# Development convenience settings
+development:
+  allow_partial_refresh: true
+  skip_validation_failures: true
+  auto_compile_objects: true
+
+# Monitoring (disabled for test)
+monitoring:
+  enabled: false

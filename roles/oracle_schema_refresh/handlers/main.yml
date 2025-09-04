@@ -1,0 +1,124 @@
+---
+# Handlers for Oracle Schema Refresh Role
+# Triggered by notify statements in tasks for cleanup and notifications
+
+- name: cleanup_temp_files
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ oracle_directories.export_dir }}/{{ export_parfile | default('') }}"
+    - "{{ oracle_directories.import_dir }}/{{ import_parfile | default('') }}"
+    - "{{ oracle_directories.export_dir }}/{{ export_log_file | default('') }}"
+    - "{{ oracle_directories.import_dir }}/{{ import_log_file | default('') }}"
+  ignore_errors: yes
+  when: error_handling.cleanup_on_failure
+
+- name: send_success_notification
+  mail:
+    to: "{{ error_handling.notification_email }}"
+    subject: "Oracle Schema Refresh - SUCCESS"
+    body: |
+      Oracle Schema Refresh completed successfully.
+      
+      Details:
+      - Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
+      - Refresh Mode: {{ oracle_schema_refresh.refresh_mode }}
+      - Source: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
+      - Target: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
+      - Duration: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
+      - Timestamp: {{ ansible_date_time.iso8601 }}
+  when: 
+    - error_handling.send_notifications
+    - error_handling.notification_email is defined
+  ignore_errors: yes
+
+- name: send_failure_notification
+  mail:
+    to: "{{ error_handling.notification_email }}"
+    subject: "Oracle Schema Refresh - FAILED"
+    body: |
+      Oracle Schema Refresh has failed.
+      
+      Details:
+      - Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
+      - Source: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
+      - Target: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
+      - Failed Task: {{ ansible_failed_task.name | default('Unknown') }}
+      - Error: {{ ansible_failed_result.msg | default('No error message') }}
+      - Timestamp: {{ ansible_date_time.iso8601 }}
+      
+      Please check the logs and rollback report for details.
+  when: 
+    - error_handling.send_notifications
+    - error_handling.notification_email is defined
+  ignore_errors: yes
+
+- name: cleanup_datapump_jobs
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ item.username }}/{{ item.password }}@{{ item.host }}:{{ item.port }}/{{ item.service_name }} <<EOF
+    DECLARE
+      v_sql VARCHAR2(1000);
+    BEGIN
+      FOR rec IN (SELECT job_name 
+                  FROM dba_datapump_jobs 
+                  WHERE job_name LIKE '%{{ refresh_timestamp }}'
+                  AND owner_name = UPPER('{{ item.username }}')
+                  AND state = 'NOT RUNNING')
+      LOOP
+        v_sql := 'DROP TABLE ' || rec.job_name;
+        EXECUTE IMMEDIATE v_sql;
+      END LOOP;
+    END;
+    /
+    EXIT;
+    EOF
+  loop:
+    - "{{ source_db }}"
+    - "{{ target_db }}"
+  no_log: true
+  ignore_errors: yes
+
+- name: update_statistics
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    BEGIN
+      FOR rec IN (SELECT username FROM dba_users 
+                  WHERE username IN ({% for schema in oracle_schema_refresh.schemas %}'{{ schema | upper }}'{% if not loop.last %},{% endif %}{% endfor %}))
+      LOOP
+        DBMS_STATS.GATHER_SCHEMA_STATS(
+          ownname => rec.username,
+          estimate_percent => DBMS_STATS.AUTO_SAMPLE_SIZE,
+          method_opt => 'FOR ALL COLUMNS SIZE AUTO',
+          degree => {{ parallel_degree }},
+          cascade => TRUE
+        );
+      END LOOP;
+    END;
+    /
+    EXIT;
+    EOF
+  no_log: true
+  ignore_errors: yes
+
+- name: compile_invalid_objects
+  shell: |
+    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    BEGIN
+      FOR rec IN (SELECT owner FROM dba_users 
+                  WHERE username IN ({% for schema in oracle_schema_refresh.schemas %}'{{ schema | upper }}'{% if not loop.last %},{% endif %}{% endfor %}))
+      LOOP
+        DBMS_UTILITY.COMPILE_SCHEMA(rec.owner);
+      END LOOP;
+    END;
+    /
+    EXIT;
+    EOF
+  no_log: true
+  ignore_errors: yes
