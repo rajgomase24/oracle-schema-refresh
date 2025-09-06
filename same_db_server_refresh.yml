@@ -1,0 +1,141 @@
+---
+# Oracle Schema Refresh - Same Database Server Playbook
+# This playbook performs an atomic schema refresh within the same Oracle database instance
+# All operations are performed directly on the database server for optimal performance
+
+- name: "Oracle Schema Refresh - Same Database Server"
+  hosts: localhost  # Control node orchestrates, but operations run on DB server
+  gather_facts: yes
+  vars_files:
+    - vault.yml  # Contains encrypted passwords
+    
+  vars:
+    # Main schema refresh configuration
+    # This structure matches what the role expects
+    oracle_schema_refresh:
+      # List of schemas to refresh (modify as needed)
+      schemas:
+        - "AUTOMATIONTEST"  # Replace with your schema name(s)
+        # - "HR"            # Add more schemas if needed
+        # - "SALES"
+        
+      # Source database configuration (where data comes from)
+      source_db:
+        host: "localhost"               # Database server hostname/IP
+        port: 1521                      # Oracle listener port
+        service_name: "nsqual"          # Oracle service name
+        username: "sys"                 # Database user with appropriate privileges
+        password: "{{ vault_source_db_password }}"  # Password from vault.yml
+        
+      # Target database configuration (where data goes to)
+      # For same database server, these should match source_db
+      target_db:
+        host: "localhost"               # Same as source for same DB refresh
+        port: 1521                      # Same as source
+        service_name: "nsqual"          # Same as source
+        username: "sys"                 # Same as source
+        password: "{{ vault_source_db_password }}"  # Same password for same DB
+        
+      # Refresh operation settings
+      refresh_mode: "same_db_atomic"    # Atomic swap mode for same database
+      same_database_refresh: true       # Enables same-DB optimizations
+      backup_before_refresh: true       # Creates backup before operation
+      preserve_original_schema: true    # Keeps original schema with timestamp suffix
+      force_session_kill: true          # Kills active sessions if needed
+      
+      # Performance and parallel processing
+      parallel_degree: 4                # Number of parallel processes (adjust based on server capacity)
+      compression_level: "ALL"          # Compress dump files to save space
+      estimate_method: "STATISTICS"     # Use database statistics for space estimation
+      
+      # Oracle directories for dump files (must exist on database server)
+      oracle_directories:
+        export_dir: "/u01/app/oracle/admin/nsqual/dpdump"  # Export dump file location
+        import_dir: "/u01/app/oracle/admin/nsqual/dpdump"  # Import dump file location (same for same DB)
+        
+      # Temporary schema naming (automatic timestamp will be added)
+      temp_schema_suffix: "_TEMP"       # Temporary schema suffix during refresh
+      backup_schema_suffix: "_OLD"      # Original schema backup suffix
+      
+      # Post-refresh validation settings
+      post_refresh_validations:
+        enabled: true                   # Enable validation checks
+        validate_constraints: true      # Check constraint integrity
+        validate_indexes: true          # Verify index creation
+        validate_grants: true           # Check user privileges
+        validate_synonyms: true         # Verify synonym creation
+        compare_row_counts: true        # Compare source vs target row counts
+        
+      # Timeout settings (in seconds)
+      timeouts:
+        connection_timeout: 60          # Database connection timeout
+        export_timeout: 14400           # Export operation timeout (4 hours)
+        import_timeout: 14400           # Import operation timeout (4 hours)
+        validation_timeout: 3600        # Validation timeout (1 hour)
+        
+    # Error handling and notification settings (simplified)
+    error_handling:
+      send_notifications: false        # Set to true if you want email notifications
+      notification_email: ""           # Email address for notifications
+      max_retry_attempts: 3            # Number of retry attempts on failure
+      retry_delay_seconds: 30          # Delay between retries
+      
+  # Pre-tasks to validate environment
+  pre_tasks:
+    - name: "Validate Oracle environment variables"
+      debug:
+        msg: |
+          Oracle Environment Check:
+          ORACLE_HOME: {{ ansible_env.ORACLE_HOME | default('/u01/app/oracle/product/19.0.0/dbhome_1') }}
+          Current User: {{ ansible_user_id }}
+          Schemas to refresh: {{ oracle_schema_refresh.schemas | join(', ') }}
+          
+    - name: "Confirm same database refresh settings"
+      debug:
+        msg: |
+          Same Database Refresh Configuration:
+          Source: {{ oracle_schema_refresh.source_db.username }}@{{ oracle_schema_refresh.source_db.host }}:{{ oracle_schema_refresh.source_db.port }}/{{ oracle_schema_refresh.source_db.service_name }}
+          Target: {{ oracle_schema_refresh.target_db.username }}@{{ oracle_schema_refresh.target_db.host }}:{{ oracle_schema_refresh.target_db.port }}/{{ oracle_schema_refresh.target_db.service_name }}
+          Mode: {{ oracle_schema_refresh.refresh_mode }}
+          Atomic Refresh: {{ oracle_schema_refresh.same_database_refresh }}
+          
+    - name: "Safety check - Confirm same database configuration"
+      assert:
+        that:
+          - oracle_schema_refresh.source_db.host == oracle_schema_refresh.target_db.host
+          - oracle_schema_refresh.source_db.service_name == oracle_schema_refresh.target_db.service_name
+          - oracle_schema_refresh.source_db.port == oracle_schema_refresh.target_db.port
+        fail_msg: |
+          ERROR: For same database refresh, source and target database settings must be identical!
+          Source: {{ oracle_schema_refresh.source_db.host }}:{{ oracle_schema_refresh.source_db.port }}/{{ oracle_schema_refresh.source_db.service_name }}
+          Target: {{ oracle_schema_refresh.target_db.host }}:{{ oracle_schema_refresh.target_db.port }}/{{ oracle_schema_refresh.target_db.service_name }}
+        success_msg: "Confirmed: Same database configuration is correct for atomic refresh"
+
+  # Main role execution
+  roles:
+    - oracle_schema_refresh
+
+  # Post-tasks for additional verification
+  post_tasks:
+    - name: "Display refresh completion summary"
+      debug:
+        msg: |
+          ========================================
+          Oracle Schema Refresh Completed Successfully!
+          ========================================
+          Schemas Refreshed: {{ oracle_schema_refresh.schemas | join(', ') }}
+          Database: {{ oracle_schema_refresh.target_db.host }}:{{ oracle_schema_refresh.target_db.port }}/{{ oracle_schema_refresh.target_db.service_name }}
+          Refresh Mode: {{ oracle_schema_refresh.refresh_mode }}
+          Completion Time: {{ ansible_date_time.iso8601 }}
+          
+          Next Steps:
+          1. Verify application connectivity to refreshed schemas
+          2. Run application-specific validation tests
+          3. Monitor database performance post-refresh
+          4. Update application configuration if needed
+          
+          Backup Information:
+          - Original schemas backed up with timestamp suffix
+          - Dump files retained in: {{ oracle_schema_refresh.oracle_directories.export_dir }}
+          - Rollback procedures available if needed
+          ========================================

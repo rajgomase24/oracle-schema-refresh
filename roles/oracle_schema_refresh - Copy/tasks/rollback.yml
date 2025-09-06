@@ -1,0 +1,233 @@
+---
+# Clean rollback file (replaced to fix indentation/duplication issues)
+
+- name: "Rollback Phase Started"
+  debug:
+    msg: |
+      Starting rollback procedures due to refresh failure
+      Failure occurred during: {{ ansible_failed_task.name | default('Unknown task') }}
+      Error: {{ ansible_failed_result.msg | default('No error message') }}
+
+- name: "Set rollback guard to avoid recursive re-entry"
+  set_fact:
+    oracle_schema_refresh_rollback_in_progress: true
+  when: oracle_schema_refresh_rollback_in_progress is not defined
+
+- name: "Determine rollback strategy"
+  set_fact:
+    rollback_strategy: >-
+      {%- if oracle_schema_refresh.same_database_refresh and oracle_schema_refresh.refresh_mode == 'same_db_atomic' -%}
+        atomic_rollback
+      {%- elif oracle_schema_refresh.backup_before_refresh -%}
+        backup_restore
+      {%- else -%}
+        cleanup_only
+      {%- endif -%}
+
+- name: "Atomic rollback (same DB atomic mode)"
+  when: rollback_strategy == 'atomic_rollback'
+  block:
+    - name: "Restore original schemas from backup suffix"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        SET PAGESIZE 0 FEEDBACK OFF VERIFY OFF
+        DECLARE
+          v_exists NUMBER;
+        BEGIN
+          -- If original user (now new imported) exists rename it out of the way
+          BEGIN
+            SELECT COUNT(*) INTO v_exists FROM dba_users WHERE username = UPPER('{{ item }}');
+            IF v_exists > 0 THEN
+              EXECUTE IMMEDIATE 'DROP USER {{ item }} CASCADE';
+            END IF;
+          EXCEPTION WHEN OTHERS THEN NULL; END;
+
+          -- Rename backup back
+          BEGIN
+            SELECT COUNT(*) INTO v_exists FROM dba_users WHERE username = UPPER('{{ item }}{{ original_schema_suffix }}');
+            IF v_exists > 0 THEN
+              EXECUTE IMMEDIATE 'ALTER USER {{ item }}{{ original_schema_suffix }} RENAME TO {{ item }}';
+            END IF;
+          EXCEPTION WHEN OTHERS THEN NULL; END;
+        END;
+        /
+        EXIT;
+        EOF
+      loop: "{{ oracle_schema_refresh.schemas }}"
+      no_log: true
+      ignore_errors: true
+
+    - name: "Drop temporary schemas"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        DECLARE
+          v_exists NUMBER;
+        BEGIN
+          SELECT COUNT(*) INTO v_exists FROM dba_users WHERE username = UPPER('{{ item }}{{ temp_schema_suffix }}');
+          IF v_exists > 0 THEN
+            EXECUTE IMMEDIATE 'DROP USER {{ item }}{{ temp_schema_suffix }} CASCADE';
+          END IF;
+        END;
+        /
+        EXIT;
+        EOF
+      loop: "{{ oracle_schema_refresh.schemas }}"
+      no_log: true
+      ignore_errors: true
+
+- name: "Backup restore rollback"
+  when: rollback_strategy == 'backup_restore'
+  block:
+    - name: "Locate backup dump files"
+      stat:
+        path: "{{ oracle_directories.import_dir }}/{{ item }}_BACKUP_{{ refresh_timestamp }}.dmp"
+      register: backup_dump_exists
+      loop: "{{ oracle_schema_refresh.schemas }}"
+      delegate_to: "{{ groups['oracle_target'][0] | default('localhost') }}"
+
+    - name: "Drop current failed schemas prior to restore"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        DECLARE v_cnt NUMBER; BEGIN
+          SELECT COUNT(*) INTO v_cnt FROM dba_users WHERE username = UPPER('{{ item.item }}');
+          IF v_cnt > 0 THEN EXECUTE IMMEDIATE 'DROP USER {{ item.item }} CASCADE'; END IF;
+        END; /
+        EXIT;
+        EOF
+      loop: "{{ backup_dump_exists.results }}"
+      when: item.stat.exists
+      no_log: true
+      ignore_errors: true
+
+    - name: "Restore schemas from backup dumps"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        impdp {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} \
+          DIRECTORY=IMPORT_DIR \
+          DUMPFILE={{ item.item }}_BACKUP_{{ refresh_timestamp }}.dmp \
+          LOGFILE={{ item.item }}_RESTORE_{{ refresh_timestamp }}.log \
+          SCHEMAS={{ item.item }} \
+          JOB_NAME=RESTORE_{{ item.item | upper }}_{{ refresh_timestamp }}
+      loop: "{{ backup_dump_exists.results }}"
+      when: item.stat.exists
+      register: restore_jobs
+      no_log: true
+      ignore_errors: true
+
+    - name: "Monitor restore job progress"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        SET PAGESIZE 0 FEEDBACK OFF
+        SELECT state FROM dba_datapump_jobs 
+        WHERE job_name = 'RESTORE_{{ item.item | upper }}_{{ refresh_timestamp }}'
+          AND owner_name = UPPER('{{ target_db.username }}');
+        EXIT; EOF
+      register: restore_status
+      until: "'COMPLETED' in restore_status.stdout or 'NOT RUNNING' in restore_status.stdout"
+      retries: 60
+      delay: 30
+      loop: "{{ backup_dump_exists.results }}"
+      when: item.stat.exists
+      no_log: true
+      ignore_errors: true
+
+- name: "Cleanup temporary artifacts"
+  block:
+    - name: "Clean up failed export/import jobs"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ item.db.username }}/{{ item.db.password }}@{{ item.db.host }}:{{ item.db.port }}/{{ item.db.service_name }} <<EOF
+        DECLARE v_sql VARCHAR2(1000); BEGIN
+          FOR rec IN (SELECT job_name FROM dba_datapump_jobs 
+                      WHERE job_name LIKE '%{{ refresh_timestamp }}' \
+                        AND owner_name = UPPER('{{ item.db.username }}')
+                        AND state IN ('EXECUTING','STOPPING')) LOOP
+            v_sql := 'DROP TABLE ' || rec.job_name; EXECUTE IMMEDIATE v_sql; END LOOP; END; /
+        EXIT; EOF
+      loop:
+        - { db: "{{ source_db }}", name: "source" }
+        - { db: "{{ target_db }}", name: "target" }
+      no_log: true
+      ignore_errors: true
+
+    - name: "Remove temporary dump files (export dir)"
+      file:
+        path: "{{ oracle_directories.export_dir }}/{{ item }}_{{ refresh_timestamp }}.dmp"
+        state: absent
+      loop: "{{ oracle_schema_refresh.schemas }}"
+      delegate_to: "{{ groups['oracle_source'][0] | default('localhost') }}"
+      ignore_errors: true
+      when: oracle_schema_refresh.schemas | length > 0
+
+    - name: "Remove temporary dump files (import dir)"
+      file:
+        path: "{{ oracle_directories.import_dir }}/{{ item }}_{{ refresh_timestamp }}.dmp"
+        state: absent
+      loop: "{{ oracle_schema_refresh.schemas }}"
+      delegate_to: "{{ groups['oracle_target'][0] | default('localhost') }}"
+      ignore_errors: true
+      when: oracle_schema_refresh.schemas | length > 0
+
+    - name: "Remove temporary log files"
+      vars:
+        log_dirs:
+          - { dir: "{{ oracle_directories.export_dir }}", server: "source" }
+          - { dir: "{{ oracle_directories.import_dir }}", server: "target" }
+      shell: |
+        find {{ dir_item.dir }} -name "*{{ refresh_timestamp }}*" -type f -name "*.log" -delete || true
+      loop: "{{ log_dirs }}"
+      loop_control:
+        loop_var: dir_item
+      delegate_to: "{{ groups['oracle_' + dir_item.server][0] | default('localhost') }}"
+      ignore_errors: true
+
+    - name: "Remove temporary parameter files"
+      vars:
+        par_dirs:
+          - { dir: "{{ oracle_directories.export_dir }}", server: "source" }
+          - { dir: "{{ oracle_directories.import_dir }}", server: "target" }
+      shell: |
+        find {{ par_item.dir }} -name "*{{ refresh_timestamp }}*" -type f -name "*.par" -delete || true
+      loop: "{{ par_dirs }}"
+      loop_control:
+        loop_var: par_item
+      delegate_to: "{{ groups['oracle_' + par_item.server][0] | default('localhost') }}"
+      ignore_errors: true
+
+- name: "Generate rollback summary report"
+  set_fact:
+    rollback_summary:
+      timestamp: "{{ ansible_date_time.iso8601 }}"
+      rollback_strategy: "{{ rollback_strategy }}"
+      schemas_affected: "{{ oracle_schema_refresh.schemas }}"
+      original_failure: "{{ ansible_failed_result.msg | default('Unknown error') }}"
+      rollback_completed: true
+
+- name: "Save rollback report"
+  copy:
+    content: |
+      Oracle Schema Refresh Rollback Report
+      Generated: {{ rollback_summary.timestamp }}
+      Strategy: {{ rollback_summary.rollback_strategy }}
+      Schemas: {{ rollback_summary.schemas_affected | join(', ') }}
+      Original Failure: {{ rollback_summary.original_failure }}
+      Result: Completed
+    dest: "{{ oracle_directories.import_dir }}/rollback_report_{{ refresh_timestamp }}.txt"
+    mode: '0644'
+  delegate_to: "{{ groups['oracle_target'][0] | default('localhost') }}"
+  ignore_errors: true
+
+- name: "Rollback Phase Completed"
+  debug:
+    msg: |
+      Rollback complete. Strategy={{ rollback_strategy }} Report=rollback_report_{{ refresh_timestamp }}.txt

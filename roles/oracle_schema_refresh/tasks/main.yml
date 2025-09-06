@@ -1,127 +1,97 @@
 ---
-# Main entry point for Oracle Schema Refresh Role
-# This orchestrates the complete refresh workflow
+---
+# Oracle Schema Refresh - Main Task File
+# Entry point orchestrating the refresh workflow
 
-- name: "Oracle Schema Refresh - Starting Process"
+- name: 'Oracle Schema Refresh - Starting Process'
   debug:
     msg: |
       Starting Oracle Schema Refresh Process
-      Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
-      Mode: {{ oracle_schema_refresh.refresh_mode }}
-      Same DB: {{ oracle_schema_refresh.same_database_refresh }}
+      Schemas: {{ oracle_schema_refresh.schemas | default([]) | join(', ') }}
+      Mode: {{ oracle_schema_refresh.refresh_mode | default('replace') }}
+      Same DB: {{ oracle_schema_refresh.same_database_refresh | default(false) }}
       Timestamp: {{ ansible_date_time.iso8601 }}
 
-- name: "Set refresh timestamp for unique naming"
+- name: 'Set refresh timestamp for unique naming'
   set_fact:
-    refresh_timestamp: "{{ ansible_date_time.epoch }}"
-    refresh_date: "{{ ansible_date_time.iso8601 }}"
+    refresh_timestamp: '{{ ansible_date_time.epoch }}'
+    refresh_date: '{{ ansible_date_time.iso8601 }}'
 
-- name: "Detect same database refresh automatically"
+- name: 'Apply safe defaults (preserve user values)'
   set_fact:
-    oracle_schema_refresh: "{{ oracle_schema_refresh | combine({'same_database_refresh': true}) }}"
-  when: 
-    - source_db.host == target_db.host
-    - source_db.port == target_db.port  
-    - source_db.service_name == target_db.service_name
+    oracle_schema_refresh: '{{ oracle_schema_refresh_defaults | combine(oracle_schema_refresh, recursive=true) }}'
+  vars:
+    oracle_schema_refresh_defaults:
+      schemas: []
+      refresh_mode: 'replace'
+      same_database_refresh: false
+      backup_before_refresh: true
+      parallel_degree: 4
+      oracle_directories:
+        export_dir: '/tmp/oracle_exports'
+        import_dir: '/tmp/oracle_exports'
 
-- name: "Validate required variables"
+- name: 'Inject dynamic timestamp-based suffixes'
+  set_fact:
+    oracle_schema_refresh: '{{ oracle_schema_refresh | combine({''temp_schema_suffix'': oracle_schema_refresh.temp_schema_suffix | default(''_TEMP_'' + refresh_timestamp), ''backup_schema_suffix'': oracle_schema_refresh.backup_schema_suffix | default(''_OLD_'' + refresh_timestamp)}, recursive=true) }}'
+
+- name: 'Detect same database refresh automatically'
+  set_fact:
+    oracle_schema_refresh: '{{ oracle_schema_refresh | combine({''same_database_refresh'': true}) }}'
+  when:
+    - oracle_schema_refresh.source_db is defined
+    - oracle_schema_refresh.target_db is defined
+    - oracle_schema_refresh.source_db.host == oracle_schema_refresh.target_db.host
+    - oracle_schema_refresh.source_db.service_name == oracle_schema_refresh.target_db.service_name
+    - oracle_schema_refresh.source_db.port == oracle_schema_refresh.target_db.port
+
+- name: 'Validate required variables'
   assert:
     that:
       - oracle_schema_refresh.schemas is defined
       - oracle_schema_refresh.schemas | length > 0
-      - source_db.host is defined
-      - source_db.username is defined
-      - target_db.host is defined
-      - target_db.username is defined
-    fail_msg: "Required variables are missing. Please check your configuration."
+      - oracle_schema_refresh.source_db is defined
+      - oracle_schema_refresh.target_db is defined
+      - oracle_schema_refresh.source_db.host is defined
+      - oracle_schema_refresh.source_db.service_name is defined
+      - oracle_schema_refresh.source_db.username is defined
+      - oracle_schema_refresh.source_db.password is defined
+      - oracle_schema_refresh.target_db.host is defined
+      - oracle_schema_refresh.target_db.service_name is defined
+      - oracle_schema_refresh.target_db.username is defined
+      - oracle_schema_refresh.target_db.password is defined
+    fail_msg: 'Required variables are missing. Please check your configuration.'
 
-- name: "Pre-refresh validations"
-  include_tasks: pre_validations.yml
-  tags:
-    - validation
-    - pre_validation
+- name: 'Derive convenience facts (source_db, target_db, oracle_directories, timeouts)'
+  set_fact:
+    source_db: '{{ oracle_schema_refresh.source_db }}'
+    target_db: '{{ oracle_schema_refresh.target_db }}'
+    oracle_directories: '{{ oracle_schema_refresh.oracle_directories | default({''export_dir'':''/tmp/oracle_exports'',''import_dir'':''/tmp/oracle_exports''}) }}'
+    timeouts: '{{ oracle_schema_refresh.timeouts | default({''connection_timeout'':60,''export_timeout'':14400,''import_timeout'':14400,''validation_timeout'':3600}) }}'
 
-- name: "Export schemas from source database"
-  include_tasks: export_schema.yml
-  tags:
-    - export
-    - datapump_export
+- name: 'Ensure export directory base path exists'
+  shell: 'mkdir -p {{ oracle_directories.export_dir }}'
+  changed_when: false
+  when: oracle_directories.export_dir is defined
 
-- name: "Prepare target database and schemas"
-  include_tasks: prepare_target.yml
-  tags:
-    - prepare
-    - target_preparation
+- name: 'Execute Oracle Schema Refresh'
+  block:
+    - name: 'Pre-refresh validations'
+      include_tasks: pre_validations.yml
 
-- name: "Import schemas to target database"
-  include_tasks: import_schema.yml
-  tags:
-    - import
-    - datapump_import
+    - name: 'Export schemas from source database'
+      include_tasks: export_schema.yml
 
-- name: "Post-refresh validations and cleanup"
-  include_tasks: post_validations.yml
-  tags:
-    - validation
-    - post_validation
+    - name: 'Prepare target database and schemas'
+      include_tasks: prepare_target.yml
 
-- name: "Oracle Schema Refresh - Process Completed Successfully"
-  debug:
-    msg: |
-      Oracle Schema Refresh Process Completed Successfully!
-      Schemas refreshed: {{ oracle_schema_refresh.schemas | join(', ') }}
-      Total execution time: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
-      Completed at: {{ ansible_date_time.iso8601 }}
+    - name: 'Import schemas to target database'
+      include_tasks: import_schema.yml
 
-- name: "Send completion notification"
-  mail:
-    to: "{{ error_handling.notification_email }}"
-    subject: "Oracle Schema Refresh Completed Successfully"
-    body: |
-      Oracle Schema Refresh Process has completed successfully.
-      
-      Details:
-      - Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
-      - Source DB: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
-      - Target DB: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
-      - Refresh Mode: {{ oracle_schema_refresh.refresh_mode }}
-      - Same Database: {{ oracle_schema_refresh.same_database_refresh }}
-      - Started: {{ refresh_date }}
-      - Completed: {{ ansible_date_time.iso8601 }}
-      - Duration: {{ ((ansible_date_time.epoch | int) - (refresh_timestamp | int)) // 60 }} minutes
-  when: 
-    - error_handling.send_notifications
-    - error_handling.notification_email is defined
-    - error_handling.notification_email != ""
-  ignore_errors: yes
+  rescue:
+    - name: 'Handle refresh failure'
+      include_tasks: rollback.yml
 
-rescue:
-  - name: "Handle refresh failure"
-    include_tasks: rollback.yml
-    tags:
-      - rollback
-      - error_handling
-
-  - name: "Send failure notification"
-    mail:
-      to: "{{ error_handling.notification_email }}"
-      subject: "Oracle Schema Refresh Failed"
-      body: |
-        Oracle Schema Refresh Process has failed.
-        
-        Details:
-        - Schemas: {{ oracle_schema_refresh.schemas | join(', ') }}
-        - Source DB: {{ source_db.host }}:{{ source_db.port }}/{{ source_db.service_name }}
-        - Target DB: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
-        - Started: {{ refresh_date }}
-        - Failed: {{ ansible_date_time.iso8601 }}
-        - Error: {{ ansible_failed_result.msg | default('Unknown error') }}
-    when: 
-      - error_handling.send_notifications
-      - error_handling.notification_email is defined
-      - error_handling.notification_email != ""
-    ignore_errors: yes
-
-  - name: "Fail the playbook after cleanup"
-    fail:
-      msg: "Oracle Schema Refresh failed. Cleanup completed. Check logs for details."
+    - name: 'Fail the playbook after cleanup'
+      fail:
+        msg: 'Oracle Schema Refresh failed. Cleanup completed. Check logs for details.'

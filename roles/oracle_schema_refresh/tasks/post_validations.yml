@@ -18,7 +18,7 @@
 
 - name: "Validate object counts against baseline"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
     SET PAGESIZE 0
@@ -48,7 +48,7 @@
 
 - name: "Check for invalid objects"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
     SET PAGESIZE 0
@@ -73,7 +73,7 @@
 
 - name: "Validate table row counts for critical tables"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
     SET PAGESIZE 0
@@ -89,7 +89,7 @@
 
 - name: "Check constraint status"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
     SET PAGESIZE 0
@@ -109,7 +109,7 @@
 
 - name: "Validate index status"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
     SET PAGESIZE 0
@@ -127,7 +127,7 @@
 
 - name: "Test basic connectivity for application users"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ item }}/{{ hostvars['localhost']['vault_' + item + '_password'] | default('test') }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
     SELECT 'CONNECTION_TEST_PASSED' FROM dual;
@@ -140,7 +140,7 @@
 
 - name: "Check tablespace usage"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
     SET PAGESIZE 0
@@ -161,7 +161,7 @@
   block:
     - name: "Verify original schemas were renamed correctly"
       shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
         export PATH=$ORACLE_HOME/bin:$PATH
         sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
         SET PAGESIZE 0
@@ -176,7 +176,7 @@
 
     - name: "Verify no temporary schemas remain"
       shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
         export PATH=$ORACLE_HOME/bin:$PATH
         sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
         SET PAGESIZE 0
@@ -190,7 +190,7 @@
 
     - name: "Verify public synonyms point to correct schemas"
       shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
         export PATH=$ORACLE_HOME/bin:$PATH
         sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
         SET PAGESIZE 0
@@ -210,7 +210,7 @@
 
 - name: "Run custom validation queries"
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
     export PATH=$ORACLE_HOME/bin:$PATH
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} @{{ oracle_directories.import_dir }}/validation_queries_{{ refresh_timestamp }}.sql
   register: custom_validation_results

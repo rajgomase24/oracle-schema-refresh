@@ -1,281 +1,49 @@
 ---
+---
 # Prepare target database and schemas for import
-# Handles both same-database atomic operations and cross-database scenarios
+# Minimal version for schema refresh
 
-- name: "Target Preparation Phase Started"
+- name: 'Target Preparation Phase Started'
   debug:
-    msg: |
-      Starting target preparation for {{ oracle_schema_refresh.refresh_mode }} mode
-      Same database: {{ oracle_schema_refresh.same_database_refresh }}
-      Target: {{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }}
+    msg: 'Starting target preparation for {{ oracle_schema_refresh.refresh_mode }} mode'
 
-- name: "Create import directory on target server"
-  file:
-    path: "{{ oracle_directories.import_dir }}"
-    state: directory
-    mode: '0755'
-    owner: oracle
-    group: oinstall
-  delegate_to: "{{ groups['oracle_target'][0] | default('localhost') }}"
-  when: not oracle_schema_refresh.same_database_refresh
-
-- name: "Create Oracle import directory object"
+- name: 'Create backup schemas'
   shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-    export PATH=$ORACLE_HOME/bin:$PATH
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=/bin:
     sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
-    CREATE OR REPLACE DIRECTORY IMPORT_DIR AS '{{ oracle_directories.import_dir }}';
-    GRANT READ, WRITE ON DIRECTORY IMPORT_DIR TO {{ target_db.username }};
+    ALTER USER {{ item | upper }} IDENTIFIED BY {{ item | upper }} ACCOUNT LOCK;
+    CREATE USER {{ item | upper }}{{ backup_schema_suffix }} IDENTIFIED BY temp_password
+    DEFAULT TABLESPACE USERS TEMPORARY TABLESPACE TEMP;
+    GRANT CONNECT TO {{ item | upper }}{{ backup_schema_suffix }};
     EXIT;
     EOF
-  no_log: true
-
-- name: "Handle active sessions (same database mode)"
-  block:
-    - name: "Identify active sessions on target schemas"
-      shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-        export PATH=$ORACLE_HOME/bin:$PATH
-        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
-        SET PAGESIZE 0
-        SET FEEDBACK OFF
-        SELECT sid || ',' || serial# 
-        FROM v\$session 
-        WHERE username = UPPER('{{ item }}') 
-        AND status = 'ACTIVE';
-        EXIT;
-        EOF
-      register: active_session_ids
-      loop: "{{ oracle_schema_refresh.schemas }}"
-      no_log: true
-
-    - name: "Kill active sessions if force_session_kill enabled"
-      shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-        export PATH=$ORACLE_HOME/bin:$PATH
-        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
-        ALTER SYSTEM KILL SESSION '{{ session_id }}';
-        EXIT;
-        EOF
-      loop: "{{ active_session_ids.results | selectattr('stdout_lines', 'defined') | map(attribute='stdout_lines') | flatten }}"
-      loop_control:
-        loop_var: session_id
-      when: 
-        - oracle_schema_refresh.force_session_kill
-        - session_id != ""
-      no_log: true
-      ignore_errors: yes
-
-  when: oracle_schema_refresh.same_database_refresh
-
-- name: "Create schema backups (if enabled)"
-  block:
-    - name: "Export existing schemas for backup"
-      shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-        export PATH=$ORACLE_HOME/bin:$PATH
-        expdp {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} \
-          SCHEMAS={{ item }} \
-          DIRECTORY=IMPORT_DIR \
-          DUMPFILE={{ item }}_BACKUP_{{ refresh_timestamp }}.dmp \
-          LOGFILE={{ item }}_BACKUP_{{ refresh_timestamp }}.log \
-          JOB_NAME=BACKUP_{{ item | upper }}_{{ refresh_timestamp }}
-      loop: "{{ oracle_schema_refresh.schemas }}"
-      register: backup_jobs
-      when: not oracle_schema_refresh.same_database_refresh
-      no_log: true
-
-    - name: "Wait for backup jobs to complete"
-      shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-        export PATH=$ORACLE_HOME/bin:$PATH
-        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
-        SET PAGESIZE 0
-        SET FEEDBACK OFF
-        SELECT state FROM dba_datapump_jobs 
-        WHERE job_name = 'BACKUP_{{ item | upper }}_{{ refresh_timestamp }}'
-        AND owner_name = UPPER('{{ target_db.username }}');
-        EXIT;
-        EOF
-      register: backup_status
-      until: "'COMPLETED' in backup_status.stdout or 'NOT RUNNING' in backup_status.stdout"
-      retries: 60
-      delay: 30
-      loop: "{{ oracle_schema_refresh.schemas }}"
-      when: 
-        - oracle_schema_refresh.backup_before_refresh
-        - not oracle_schema_refresh.same_database_refresh
-      no_log: true
-
+  loop: '{{ oracle_schema_refresh.schemas }}'
   when: oracle_schema_refresh.backup_before_refresh
-
-- name: "Prepare schemas for same database atomic refresh"
-  block:
-    - name: "Create temporary schemas with unique suffixes"
-      shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-        export PATH=$ORACLE_HOME/bin:$PATH
-        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
-        -- Create temporary user for atomic swap
-        CREATE USER {{ item }}{{ temp_schema_suffix }} IDENTIFIED BY "TempPass{{ refresh_timestamp }}";
-        
-        -- Grant necessary privileges
-        GRANT CONNECT, RESOURCE TO {{ item }}{{ temp_schema_suffix }};
-        GRANT UNLIMITED TABLESPACE TO {{ item }}{{ temp_schema_suffix }};
-        
-        -- Copy tablespace assignments
-        DECLARE
-          v_default_ts VARCHAR2(128);
-          v_temp_ts VARCHAR2(128);
-        BEGIN
-          SELECT default_tablespace, temporary_tablespace 
-          INTO v_default_ts, v_temp_ts
-          FROM dba_users 
-          WHERE username = UPPER('{{ item }}');
-          
-          EXECUTE IMMEDIATE 'ALTER USER {{ item }}{{ temp_schema_suffix }} DEFAULT TABLESPACE ' || v_default_ts;
-          EXECUTE IMMEDIATE 'ALTER USER {{ item }}{{ temp_schema_suffix }} TEMPORARY TABLESPACE ' || v_temp_ts;
-        END;
-        /
-        EXIT;
-        EOF
-      loop: "{{ oracle_schema_refresh.schemas }}"
-      register: temp_schema_creation
-      no_log: true
-
-    - name: "Set temp schema variables for import"
-      set_fact:
-        temp_schemas: "{{ temp_schemas | default({}) | combine({item: item + temp_schema_suffix}) }}"
-      loop: "{{ oracle_schema_refresh.schemas }}"
-
-  when: 
-    - oracle_schema_refresh.same_database_refresh
-    - oracle_schema_refresh.refresh_mode == 'same_db_atomic'
-
-- name: "Prepare schemas for traditional refresh mode"
-  block:
-    - name: "Drop existing objects in dependency order"
-      shell: |
-        export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-        export PATH=$ORACLE_HOME/bin:$PATH
-        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
-        -- Disable foreign key constraints first
-        DECLARE
-          v_sql VARCHAR2(4000);
-        BEGIN
-          FOR rec IN (SELECT constraint_name, owner, table_name 
-                      FROM dba_constraints 
-                      WHERE owner = UPPER('{{ item }}') 
-                      AND constraint_type = 'R'
-                      AND status = 'ENABLED') 
-          LOOP
-            v_sql := 'ALTER TABLE ' || rec.owner || '.' || rec.table_name || 
-                     ' DISABLE CONSTRAINT ' || rec.constraint_name;
-            EXECUTE IMMEDIATE v_sql;
-          END LOOP;
-        END;
-        /
-
-        -- Drop objects in proper order
-        DECLARE
-          v_sql VARCHAR2(4000);
-        BEGIN
-          -- Drop materialized views
-          FOR rec IN (SELECT mview_name FROM dba_mviews WHERE owner = UPPER('{{ item }}'))
-          LOOP
-            v_sql := 'DROP MATERIALIZED VIEW {{ item }}.' || rec.mview_name;
-            EXECUTE IMMEDIATE v_sql;
-          END LOOP;
-          
-          -- Drop views
-          FOR rec IN (SELECT view_name FROM dba_views WHERE owner = UPPER('{{ item }}'))
-          LOOP
-            v_sql := 'DROP VIEW {{ item }}.' || rec.view_name;
-            EXECUTE IMMEDIATE v_sql;
-          END LOOP;
-          
-          -- Drop tables (cascade constraints)
-          FOR rec IN (SELECT table_name FROM dba_tables WHERE owner = UPPER('{{ item }}'))
-          LOOP
-            v_sql := 'DROP TABLE {{ item }}.' || rec.table_name || ' CASCADE CONSTRAINTS PURGE';
-            EXECUTE IMMEDIATE v_sql;
-          END LOOP;
-          
-          -- Drop sequences
-          FOR rec IN (SELECT sequence_name FROM dba_sequences WHERE sequence_owner = UPPER('{{ item }}'))
-          LOOP
-            v_sql := 'DROP SEQUENCE {{ item }}.' || rec.sequence_name;
-            EXECUTE IMMEDIATE v_sql;
-          END LOOP;
-          
-          -- Drop procedures, functions, packages
-          FOR rec IN (SELECT object_name, object_type 
-                      FROM dba_objects 
-                      WHERE owner = UPPER('{{ item }}') 
-                      AND object_type IN ('PROCEDURE', 'FUNCTION', 'PACKAGE'))
-          LOOP
-            v_sql := 'DROP ' || rec.object_type || ' {{ item }}.' || rec.object_name;
-            EXECUTE IMMEDIATE v_sql;
-          END LOOP;
-        END;
-        /
-        EXIT;
-        EOF
-      loop: "{{ oracle_schema_refresh.schemas }}"
-      when: oracle_schema_refresh.refresh_mode == 'replace'
-      no_log: true
-      ignore_errors: yes
-
-  when: 
-    - not oracle_schema_refresh.same_database_refresh
-    - oracle_schema_refresh.refresh_mode == 'replace'
-
-- name: "Verify tablespace availability"
-  shell: |
-    export ORACLE_HOME={{ oracle_client[ansible_os_family | lower].oracle_home }}
-    export PATH=$ORACLE_HOME/bin:$PATH
-    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
-    SET PAGESIZE 0
-    SET FEEDBACK OFF
-    SELECT tablespace_name, 
-           ROUND((total_bytes - used_bytes)/1024/1024, 2) as free_mb
-    FROM (
-      SELECT tablespace_name,
-             SUM(bytes) as total_bytes
-      FROM dba_data_files
-      GROUP BY tablespace_name
-    ) total,
-    (
-      SELECT tablespace_name,
-             NVL(SUM(bytes), 0) as used_bytes
-      FROM dba_segments
-      GROUP BY tablespace_name
-    ) used
-    WHERE total.tablespace_name = used.tablespace_name(+);
-    EXIT;
-    EOF
-  register: tablespace_info
   no_log: true
 
-- name: "Create schema mapping for import"
-  set_fact:
-    schema_mapping: >-
-      {%- set mapping = {} -%}
-      {%- for schema in oracle_schema_refresh.schemas -%}
-        {%- if oracle_schema_refresh.same_database_refresh and oracle_schema_refresh.refresh_mode == 'same_db_atomic' -%}
-          {%- set _ = mapping.update({schema: schema + temp_schema_suffix}) -%}
-        {%- else -%}
-          {%- set _ = mapping.update({schema: schema}) -%}
-        {%- endif -%}
-      {%- endfor -%}
-      {{ mapping }}
+- name: 'Create temporary schemas'
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=/bin:
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    CREATE USER {{ item | upper }}{{ temp_schema_suffix }} IDENTIFIED BY temp_password
+    DEFAULT TABLESPACE USERS TEMPORARY TABLESPACE TEMP;
+    GRANT CONNECT, RESOURCE TO {{ item | upper }}{{ temp_schema_suffix }};
+    EXIT;
+    EOF
+  loop: '{{ oracle_schema_refresh.schemas }}'
+  when: oracle_schema_refresh.same_database_refresh
+  no_log: true
 
-- name: "Target Preparation Phase Completed Successfully"
-  debug:
-    msg: |
-      Target preparation completed:
-      - Import directory: {{ oracle_directories.import_dir }}
-      - Schema mapping: {{ schema_mapping }}
-      - Backup created: {{ oracle_schema_refresh.backup_before_refresh }}
-      - Same database mode: {{ oracle_schema_refresh.same_database_refresh }}
-      - Refresh mode: {{ oracle_schema_refresh.refresh_mode }}
+- name: 'Grant necessary privileges'
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=/bin:
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    GRANT DATAPUMP_IMP_FULL_DATABASE TO {{ item | upper }}{{ temp_schema_suffix }};
+    EXIT;
+    EOF
+  loop: '{{ oracle_schema_refresh.schemas }}'
+  when: oracle_schema_refresh.same_database_refresh
+  no_log: true

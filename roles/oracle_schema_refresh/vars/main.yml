@@ -1,33 +1,77 @@
 ---
 # Default variables for Oracle Schema Refresh Role
-# These can be overridden in playbooks, inventory, or group_vars
+# These are fallback values only - user configuration takes precedence
 
-# Schema Configuration
-oracle_schema_refresh:
-  schemas: []                                    # List of schema names to refresh
-  same_database_refresh: false                   # Auto-detected if source == target
-  refresh_mode: "replace"                        # replace|merge|incremental|same_db_atomic
-  backup_before_refresh: true                    # Create backup before refresh
-  preserve_original_schema: true                 # Keep original schema as backup
-  force_session_kill: false                     # Forcefully terminate active sessions
+# Oracle client configuration (environment detection)
+oracle_client_config:
+  linux:
+    oracle_home: "{{ ansible_env.ORACLE_HOME | default('/u01/app/oracle/product/19.0.0/dbhome_1') }}"
+    tns_admin: "{{ ansible_env.TNS_ADMIN | default(ansible_env.ORACLE_HOME + '/network/admin') }}"
+    path_separator: ":"
+    shell: "/bin/bash"
+  windows:
+    oracle_home: "{{ ansible_env.ORACLE_HOME | default('C:\\app\\oracle\\product\\19.0.0\\dbhome_1') }}"
+    tns_admin: "{{ ansible_env.TNS_ADMIN | default(ansible_env.ORACLE_HOME + '\\network\\admin') }}"
+    path_separator: ";"
+    shell: "cmd"
 
-# Database Connection Details
-source_db:
-  host: ""
-  port: 1521
-  service_name: ""
-  username: ""
-  password: "{{ vault_source_db_password }}"    # Always use Ansible Vault
-  
-target_db:
-  host: ""
-  port: 1521
-  service_name: ""
-  username: ""
-  password: "{{ vault_target_db_password }}"    # Always use Ansible Vault
+# Default timeout settings (in seconds)
+default_timeouts:
+  connection_timeout: 60
+  export_timeout: 14400   # 4 hours
+  import_timeout: 14400   # 4 hours
+  validation_timeout: 3600  # 1 hour
 
-# Schema Naming Configuration
-temp_schema_suffix: "_TEMP_{{ ansible_date_time.epoch }}"
+# Default retry settings
+default_retries:
+  max_attempts: 3
+  delay_seconds: 30
+
+# Default Oracle directory settings - ONLY used if not specified by user
+default_oracle_directories:
+  export_dir: "/tmp/oracle_exports"
+  import_dir: "/tmp/oracle_exports"
+  create_if_missing: true
+  cleanup_after: false
+
+# Data Pump job configuration defaults
+default_datapump_jobs:
+  job_name_prefix: "ANSIBLE_REFRESH"
+  keep_master_table: false
+  reuse_dumpfiles: false
+
+# Default validation settings
+default_validations:
+  enabled: true
+  validate_constraints: true
+  validate_indexes: true
+  validate_grants: true
+  validate_synonyms: true
+  compare_row_counts: true
+  compare_object_counts: true
+  check_invalid_objects: true
+  compile_invalid_objects: true
+  update_statistics: true
+
+# Default security settings
+default_security:
+  encrypt_dump_files: false
+  encryption_password: ""
+  mask_sensitive_data: false
+  audit_operations: true
+
+# Default error handling and logging
+default_error_handling:
+  cleanup_on_failure: true
+  send_notifications: false
+  detailed_logging: true
+  log_retention_days: 30
+
+# Default monitoring and reporting
+default_monitoring:
+  enabled: false
+  progress_reporting: true
+  performance_metrics: true
 original_schema_suffix: "_OLD_{{ ansible_date_time.epoch }}"
 
 # Performance Configuration

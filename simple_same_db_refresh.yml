@@ -1,0 +1,54 @@
+---
+# Oracle Schema Refresh - Same Database Server Playbook (Simplified)
+# This playbook follows the exact structure from working_same_database_refresh.yml
+
+- name: "Oracle Schema Refresh - Same Database Server"
+  hosts: localhost
+  gather_facts: yes
+  vars_files:
+    - vault.yml
+
+  vars:
+    # Schema refresh configuration - Exact structure from working example
+    oracle_schema_refresh:
+      schemas:
+        - "AUTOMATIONTEST"
+
+      source_db:
+        host: "localhost"
+        port: 1521
+        service_name: "nsqual"
+        username: "sys"
+        password: "{{ vault_source_db_password }}"
+
+      target_db:
+        host: "localhost"
+        port: 1521
+        service_name: "nsqual"
+        username: "sys"
+        password: "{{ vault_source_db_password }}"  # Same DB, same password
+
+      # Refresh settings
+      refresh_mode: "same_db_atomic"
+      same_database_refresh: true
+      backup_before_refresh: true
+      parallel_degree: 4
+
+      # File locations on database servers
+      oracle_directories:
+        export_dir: "/u01/app/oracle/admin/nsqual/dpdump"
+        import_dir: "/u01/app/oracle/admin/nsqual/dpdump"
+
+      # Performance settings
+      compression_level: "ALL"
+      estimate_method: "STATISTICS"
+
+      # Validation settings
+      post_refresh_validations:
+        enabled: true
+        validate_constraints: true
+        validate_indexes: true
+        compare_row_counts: true
+
+  roles:
+    - oracle_schema_refresh

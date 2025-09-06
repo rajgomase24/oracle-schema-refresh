@@ -1,0 +1,18 @@
+# Sample vault.yml file
+# Create the actual file using: ansible-vault create vault.yml
+# Edit using: ansible-vault edit vault.yml
+
+# Database passwords (encrypt these values when creating the actual vault file)
+vault_source_db_password: "YourOraclePassword123!"
+
+# Additional passwords if needed
+vault_system_password: "SystemPassword123!"
+vault_datapump_password: "DataPumpPassword123!"
+
+# Email credentials for notifications (optional)
+vault_smtp_username: "your-email@company.com"
+vault_smtp_password: "EmailPassword123!"
+
+# Example of how to create the encrypted vault file:
+# ansible-vault create vault.yml
+# Then add the above variables with your actual passwords

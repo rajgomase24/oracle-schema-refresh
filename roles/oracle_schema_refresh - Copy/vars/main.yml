@@ -1,0 +1,160 @@
+---
+# Default variables for Oracle Schema Refresh Role
+# These are fallback values only - user configuration takes precedence
+
+# Oracle client configuration (environment detection)
+oracle_client_config:
+  linux:
+    oracle_home: "{{ ansible_env.ORACLE_HOME | default('/u01/app/oracle/product/19.0.0/dbhome_1') }}"
+    tns_admin: "{{ ansible_env.TNS_ADMIN | default(ansible_env.ORACLE_HOME + '/network/admin') }}"
+    path_separator: ":"
+    shell: "/bin/bash"
+  windows:
+    oracle_home: "{{ ansible_env.ORACLE_HOME | default('C:\\app\\oracle\\product\\19.0.0\\dbhome_1') }}"
+    tns_admin: "{{ ansible_env.TNS_ADMIN | default(ansible_env.ORACLE_HOME + '\\network\\admin') }}"
+    path_separator: ";"
+    shell: "cmd"
+
+# Default timeout settings (in seconds)
+default_timeouts:
+  connection_timeout: 60
+  export_timeout: 14400   # 4 hours
+  import_timeout: 14400   # 4 hours
+  validation_timeout: 3600  # 1 hour
+
+# Default retry settings
+default_retries:
+  max_attempts: 3
+  delay_seconds: 30
+
+# Default Oracle directory settings - ONLY used if not specified by user
+default_oracle_directories:
+  export_dir: "/tmp/oracle_exports"
+  import_dir: "/tmp/oracle_exports"
+  create_if_missing: true
+  cleanup_after: false
+
+# Data Pump job configuration defaults
+default_datapump_jobs:
+  job_name_prefix: "ANSIBLE_REFRESH"
+  keep_master_table: false
+  reuse_dumpfiles: false
+
+# Default validation settings
+default_validations:
+  enabled: true
+  validate_constraints: true
+  validate_indexes: true
+  validate_grants: true
+  validate_synonyms: true
+  compare_row_counts: true
+  compare_object_counts: true
+  check_invalid_objects: true
+  compile_invalid_objects: true
+  update_statistics: true
+
+# Default security settings
+default_security:
+  encrypt_dump_files: false
+  encryption_password: ""
+  mask_sensitive_data: false
+  audit_operations: true
+
+# Default error handling and logging
+default_error_handling:
+  cleanup_on_failure: true
+  send_notifications: false
+  detailed_logging: true
+  log_retention_days: 30
+
+# Default monitoring and reporting
+default_monitoring:
+  enabled: false
+  progress_reporting: true
+  performance_metrics: true
+original_schema_suffix: "_OLD_{{ ansible_date_time.epoch }}"
+
+# Performance Configuration
+parallel_degree: 4                              # Based on system resources
+export_compression: "ALL"                       # NONE|METADATA_ONLY|DATA_ONLY|ALL
+import_transform: true                           # Enable data transformation
+
+# Oracle Directory Configuration
+oracle_directories:
+  export_dir: "/u01/app/oracle/admin/{{ source_db.service_name }}/dpdump"
+  import_dir: "/u01/app/oracle/admin/{{ target_db.service_name }}/dpdump"
+  
+# Data Pump Job Configuration
+datapump_jobs:
+  export_job_prefix: "EXPORT"
+  import_job_prefix: "IMPORT"
+  max_job_runtime: 28800                         # 8 hours in seconds
+  job_monitor_interval: 60                       # Check job status every 60 seconds
+
+# Object Filtering
+exclude_objects:
+  - "STATISTICS"
+  - "TABLE_STATISTICS" 
+  - "INDEX_STATISTICS"
+  
+include_objects: []                              # If empty, include all objects
+
+# Tablespace Configuration
+tablespace_mapping: {}                          # Map source tablespaces to target tablespaces
+
+# Validation Configuration
+validations:
+  check_object_counts: true
+  check_row_counts: true
+  check_constraints: true
+  check_invalid_objects: true
+  compile_invalid_objects: true
+  update_statistics: true
+
+# Error Handling Configuration
+error_handling:
+  max_retries: 3
+  retry_delay: 30                               # seconds
+  cleanup_on_failure: true
+  send_notifications: false
+  notification_email: ""
+
+# Logging Configuration
+logging:
+  log_level: "INFO"                             # DEBUG|INFO|WARN|ERROR
+  log_retention_days: 30
+  detailed_logging: true
+
+# Security Configuration
+security:
+  encrypt_dump_files: false
+  encryption_password: "{{ vault_encryption_password | default('') }}"
+  audit_operations: true
+
+# Database Server Configuration
+database_servers:
+  source_server: "{{ groups['oracle_source'][0] | default(source_db.host) }}"
+  target_server: "{{ groups['oracle_target'][0] | default(target_db.host) }}"
+
+# Oracle Client Configuration (on database servers)
+oracle_client:
+  linux:
+    oracle_home: "/u01/app/oracle/product/19.0.0/dbhome_1"
+    path_separator: ":"
+    oracle_sid: "{{ source_db.service_name }}"  # Default for source operations
+  windows:
+    oracle_home: "C:\\app\\oracle\\product\\19.0.0\\dbhome_1"
+    path_separator: ";"
+    oracle_sid: "{{ source_db.service_name }}"  # Default for source operations
+
+# Connection Configuration (local connections on database servers)
+db_connections:
+  source_local: "{{ source_db.username }}/{{ source_db.password }}@{{ source_db.service_name }}"
+  target_local: "{{ target_db.username }}/{{ target_db.password }}@{{ target_db.service_name }}"
+
+# Timeout Configuration (in seconds)
+timeouts:
+  connection_timeout: 30
+  export_timeout: 14400                         # 4 hours
+  import_timeout: 14400                         # 4 hours
+  validation_timeout: 1800                      # 30 minutes

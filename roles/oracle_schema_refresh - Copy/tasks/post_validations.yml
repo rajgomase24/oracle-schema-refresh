@@ -1,0 +1,303 @@
+---
+# Post-refresh validations to ensure successful schema refresh
+# Compares source vs target metrics and validates data integrity
+
+- name: "Post-Validation Phase Started"
+  debug:
+    msg: "Starting post-refresh validations at {{ ansible_date_time.iso8601 }}"
+
+- name: "Generate validation SQL script"
+  template:
+    src: validation_queries.sql.j2
+    dest: "{{ oracle_directories.import_dir }}/validation_queries_{{ refresh_timestamp }}.sql"
+    mode: '0644'
+  vars:
+    schemas: "{{ oracle_schema_refresh.schemas }}"
+    critical_tables: "{{ critical_tables | default([]) }}"
+  delegate_to: "{{ groups['oracle_target'][0] | default('localhost') }}"
+
+- name: "Validate object counts against baseline"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT object_type || ':' || COUNT(*) 
+    FROM dba_objects 
+    WHERE owner = UPPER('{{ item }}')
+    AND status = 'VALID'
+    GROUP BY object_type;
+    EXIT;
+    EOF
+  register: target_object_counts
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+
+- name: "Compare object counts with baseline"
+  set_fact:
+    validation_results: "{{ validation_results | default({}) | combine({item.item: {'baseline': schema_baselines[item.item], 'target': item.stdout_lines, 'status': 'checking'}}) }}"
+  loop: "{{ target_object_counts.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: "Validate object count consistency"
+  set_fact:
+    validation_results: "{{ validation_results | combine({item: validation_results[item] | combine({'status': 'pass' if validation_results[item].baseline|sort == validation_results[item].target|sort else 'fail'})}) }}"
+  loop: "{{ oracle_schema_refresh.schemas }}"
+
+- name: "Check for invalid objects"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT COUNT(*) 
+    FROM dba_objects 
+    WHERE owner = UPPER('{{ item }}')
+    AND status = 'INVALID';
+    EXIT;
+    EOF
+  register: invalid_objects_count
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+
+- name: "Report invalid objects"
+  debug:
+    msg: "Schema {{ item.item }} has {{ item.stdout }} invalid objects"
+  loop: "{{ invalid_objects_count.results }}"
+  when: item.stdout | int > 0
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: "Validate table row counts for critical tables"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT COUNT(*) FROM {{ item.0 }}.{{ item.1 }};
+    EXIT;
+    EOF
+  register: table_row_counts
+  loop: "{{ oracle_schema_refresh.schemas | product(critical_tables | default([])) | list }}"
+  when: critical_tables is defined and critical_tables | length > 0
+  no_log: true
+  ignore_errors: yes
+
+- name: "Check constraint status"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT constraint_type, 
+           SUM(CASE WHEN status = 'ENABLED' THEN 1 ELSE 0 END) as enabled,
+           SUM(CASE WHEN status = 'DISABLED' THEN 1 ELSE 0 END) as disabled
+    FROM dba_constraints 
+    WHERE owner = UPPER('{{ item }}')
+    AND constraint_type IN ('P', 'U', 'R', 'C')
+    GROUP BY constraint_type;
+    EXIT;
+    EOF
+  register: constraint_status
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+
+- name: "Validate index status"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT 
+      SUM(CASE WHEN status = 'VALID' THEN 1 ELSE 0 END) as valid_indexes,
+      SUM(CASE WHEN status = 'UNUSABLE' THEN 1 ELSE 0 END) as unusable_indexes
+    FROM dba_indexes 
+    WHERE owner = UPPER('{{ item }}');
+    EXIT;
+    EOF
+  register: index_status
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+
+- name: "Test basic connectivity for application users"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ item }}/{{ hostvars['localhost']['vault_' + item + '_password'] | default('test') }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SELECT 'CONNECTION_TEST_PASSED' FROM dual;
+    EXIT;
+    EOF
+  register: user_connectivity
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+  ignore_errors: yes
+
+- name: "Check tablespace usage"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+    SET PAGESIZE 0
+    SET FEEDBACK OFF
+    SELECT tablespace_name,
+           ROUND(SUM(bytes)/1024/1024, 2) as used_mb
+    FROM dba_segments 
+    WHERE owner = UPPER('{{ item }}')
+    GROUP BY tablespace_name
+    ORDER BY used_mb DESC;
+    EXIT;
+    EOF
+  register: tablespace_usage
+  loop: "{{ oracle_schema_refresh.schemas }}"
+  no_log: true
+
+- name: "Validate same database atomic swap (if applicable)"
+  block:
+    - name: "Verify original schemas were renamed correctly"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        SET PAGESIZE 0
+        SET FEEDBACK OFF
+        SELECT username FROM dba_users 
+        WHERE username = UPPER('{{ item }}{{ original_schema_suffix }}');
+        EXIT;
+        EOF
+      register: backup_schema_check
+      loop: "{{ oracle_schema_refresh.schemas }}"
+      no_log: true
+
+    - name: "Verify no temporary schemas remain"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        SET PAGESIZE 0
+        SET FEEDBACK OFF
+        SELECT COUNT(*) FROM dba_users 
+        WHERE username LIKE '%{{ temp_schema_suffix | replace(refresh_timestamp, '') }}%';
+        EXIT;
+        EOF
+      register: temp_schema_cleanup_check
+      no_log: true
+
+    - name: "Verify public synonyms point to correct schemas"
+      shell: |
+        export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} <<EOF
+        SET PAGESIZE 0
+        SET FEEDBACK OFF
+        SELECT COUNT(*) FROM dba_synonyms 
+        WHERE table_owner = UPPER('{{ item }}')
+        AND owner = 'PUBLIC';
+        EXIT;
+        EOF
+      register: synonym_validation
+      loop: "{{ oracle_schema_refresh.schemas }}"
+      no_log: true
+
+  when: 
+    - oracle_schema_refresh.same_database_refresh
+    - oracle_schema_refresh.refresh_mode == 'same_db_atomic'
+
+- name: "Run custom validation queries"
+  shell: |
+    export ORACLE_HOME={{ oracle_client_config.linux.oracle_home }}
+    export PATH=$ORACLE_HOME/bin:$PATH
+    sqlplus -S {{ target_db.username }}/{{ target_db.password }}@{{ target_db.host }}:{{ target_db.port }}/{{ target_db.service_name }} @{{ oracle_directories.import_dir }}/validation_queries_{{ refresh_timestamp }}.sql
+  register: custom_validation_results
+  no_log: true
+  ignore_errors: yes
+
+- name: "Generate validation summary report"
+  set_fact:
+    validation_summary:
+      timestamp: "{{ ansible_date_time.iso8601 }}"
+      refresh_mode: "{{ oracle_schema_refresh.refresh_mode }}"
+      same_database: "{{ oracle_schema_refresh.same_database_refresh }}"
+      schemas: "{{ oracle_schema_refresh.schemas }}"
+      object_counts: "{{ validation_results }}"
+      invalid_objects: "{{ invalid_objects_count.results | map(attribute='stdout') | map('int') | sum }}"
+      constraint_issues: "{{ constraint_status.results | selectattr('stdout', 'search', 'DISABLED') | list | length }}"
+      index_issues: "{{ index_status.results | selectattr('stdout', 'search', 'UNUSABLE') | list | length }}"
+      connectivity_issues: "{{ user_connectivity.results | selectattr('failed', 'defined') | list | length }}"
+      overall_status: "{{ 'PASS' if (validation_results.values() | selectattr('status', 'equalto', 'fail') | list | length == 0) else 'FAIL' }}"
+
+- name: "Display validation summary"
+  debug:
+    msg: |
+      =================================
+      ORACLE SCHEMA REFRESH VALIDATION SUMMARY
+      =================================
+      Refresh completed at: {{ validation_summary.timestamp }}
+      Refresh mode: {{ validation_summary.refresh_mode }}
+      Same database: {{ validation_summary.same_database }}
+      Schemas processed: {{ validation_summary.schemas | join(', ') }}
+      
+      VALIDATION RESULTS:
+      - Object count validation: {{ 'PASS' if validation_results.values() | selectattr('status', 'equalto', 'fail') | list | length == 0 else 'FAIL' }}
+      - Invalid objects: {{ validation_summary.invalid_objects }}
+      - Constraint issues: {{ validation_summary.constraint_issues }}
+      - Index issues: {{ validation_summary.index_issues }}
+      - Connectivity issues: {{ validation_summary.connectivity_issues }}
+      
+      OVERALL STATUS: {{ validation_summary.overall_status }}
+      =================================
+
+- name: "Save validation report to file"
+  copy:
+    content: |
+      Oracle Schema Refresh Validation Report
+      Generated: {{ validation_summary.timestamp }}
+      
+      Configuration:
+      - Refresh Mode: {{ validation_summary.refresh_mode }}
+      - Same Database: {{ validation_summary.same_database }}
+      - Schemas: {{ validation_summary.schemas | join(', ') }}
+      
+      Validation Results:
+      {% for schema in oracle_schema_refresh.schemas %}
+      Schema: {{ schema }}
+      - Object Count Status: {{ validation_results[schema].status }}
+      - Invalid Objects: {{ invalid_objects_count.results[loop.index0].stdout }}
+      {% endfor %}
+      
+      Summary:
+      - Total Invalid Objects: {{ validation_summary.invalid_objects }}
+      - Constraint Issues: {{ validation_summary.constraint_issues }}
+      - Index Issues: {{ validation_summary.index_issues }}
+      - Connectivity Issues: {{ validation_summary.connectivity_issues }}
+      
+      Overall Status: {{ validation_summary.overall_status }}
+    dest: "{{ oracle_directories.import_dir }}/validation_report_{{ refresh_timestamp }}.txt"
+    mode: '0644'
+  delegate_to: "{{ groups['oracle_target'][0] | default('localhost') }}"
+
+- name: "Fail if critical validations failed"
+  fail:
+    msg: |
+      Critical validation failures detected:
+      {% for schema in oracle_schema_refresh.schemas %}
+      {% if validation_results[schema].status == 'fail' %}
+      - Schema {{ schema }}: Object count mismatch
+      {% endif %}
+      {% endfor %}
+      Check validation report: {{ oracle_directories.import_dir }}/validation_report_{{ refresh_timestamp }}.txt
+  when: validation_summary.overall_status == 'FAIL'
+
+- name: "Post-Validation Phase Completed Successfully"
+  debug:
+    msg: |
+      Post-validation completed successfully:
+      - All object counts match baseline: ✓
+      - Total invalid objects: {{ validation_summary.invalid_objects }}
+      - All critical validations passed: ✓
+      - Validation report saved: validation_report_{{ refresh_timestamp }}.txt
